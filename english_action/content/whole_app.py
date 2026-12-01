@@ -121,6 +121,32 @@ def _response_matches(actual: dict, declared: dict) -> bool:
     return all(actual.get(key) == value for key, value in declared.items())
 
 
+def _source_bindings_match(item: dict, answer: dict) -> bool:
+    """Compare ordered bindings, not the embedded source payload."""
+    sources = item.get("sources")
+    bindings = answer.get("sourceBindings")
+    if (not isinstance(sources, list) or not isinstance(bindings, list)
+            or not sources or len(sources) != len(bindings)):
+        return False
+    for source, binding in zip(sources, bindings):
+        if not isinstance(source, dict):
+            return False
+        if source.get("binding") == "shared":
+            # Both contracts use the same exact canonical reference shape.
+            if source != binding:
+                return False
+        elif source.get("binding") == "embedded":
+            # Canonical records can also be supplied by the caller.
+            if (source.keys() != {"binding", "content", "provenance"}
+                    or not isinstance(source["content"], dict)
+                    or not isinstance(source["provenance"], dict)
+                    or binding != {"binding": "embedded", "itemRevision": item["revision"]}):
+                return False
+        else:
+            return False
+    return True
+
+
 def _product_key(ref: dict) -> tuple:
     return tuple(ref.get(k) for k in ("owner", "sourcePath", "sourceCommit", "locator"))
 
@@ -275,7 +301,7 @@ class _Validation:
                     self.add("ANSWER_ITEM_BINDING", record, "itemRef")
                 if not _response_matches(item.get("response", {}), record.get("response", {})):
                     self.add("ANSWER_RESPONSE_MISMATCH", record, "response")
-                if item.get("sources") != record.get("sourceBindings"):
+                if not _source_bindings_match(item, record):
                     self.add("ANSWER_SOURCE_MISMATCH", record, "sourceBindings")
             for n, source in enumerate(record.get("sourceBindings", ())):
                 if source["binding"] == "shared":
