@@ -225,6 +225,49 @@ class RecoveryTests(unittest.TestCase):
         with self.assertRaises(ci.Blocked):
             ci.revision_targets(self.target, self.api.hist)
 
+    def test_e05_adoption_preserves_all_previous_pins(self):
+        self.target.update(e02_from="b" * 40, e02_pin="f" * 40,
+                           e02_product_revisions=["b" * 40],
+                           e03_from="c" * 40, e03_pin="9" * 40,
+                           e04_from="d" * 40, e04_pin="8" * 40,
+                           e05_from="e" * 40, e05_pin="7" * 40)
+        self.api.hist.append("6" * 40)
+        targets = ci.revision_targets(self.target, self.api.hist)
+        self.assertEqual([targets[sha]["pin"] for sha in self.api.hist],
+                         [c * 40 for c in "af9877"])
+        self.assertEqual([targets[sha].get("e05_active", False) for sha in self.api.hist],
+                         [False, False, False, False, True, True])
+        self.assertTrue(all(targets[self.api.hist[-1]][f"e0{n}_active"]
+                            for n in (2, 3, 4)))
+        self.api.status_map = {
+            sha: [status(suite, pin=targets[sha]["pin"]) for suite in self.target["suites"]]
+            for sha in self.api.hist
+        }
+        self.assertEqual(ci.select_work(self.api, "english-content", self.target,
+                                        "", "ci[bot]"), [])
+        self.api.status_map[self.api.hist[-1]] = [
+            status(suite, pin="8" * 40) for suite in self.target["suites"]]
+        self.assertEqual(ci.select_work(self.api, "english-content", self.target,
+                                        "", "ci[bot]"),
+                         [(self.api.hist[-1], self.target["suites"])])
+
+    def test_e05_missing_or_out_of_order_adoption_fails_closed(self):
+        self.target.update(e02_from="b" * 40, e02_pin="f" * 40,
+                           e02_product_revisions=["b" * 40],
+                           e03_from="c" * 40, e03_pin="9" * 40,
+                           e04_from="d" * 40, e04_pin="8" * 40,
+                           e05_from="e" * 40, e05_pin="7" * 40)
+        for missing in ("e05_from", "e05_pin", "e04_from", "e04_pin"):
+            with self.subTest(missing=missing):
+                target = dict(self.target)
+                del target[missing]
+                with self.assertRaises(ci.Blocked):
+                    ci.revision_targets(target, self.api.hist)
+        for adoption in ("0" * 40, "c" * 40, "d" * 40):
+            with self.subTest(adoption=adoption):
+                with self.assertRaises(ci.Blocked):
+                    ci.revision_targets({**self.target, "e05_from": adoption}, self.api.hist)
+
     def test_e02_unverified_product_revision_blocks_before_private_execution(self):
         self.target.update(e02_from="d" * 40, e02_pin="f" * 40,
                            e02_product_revisions=["0" * 40])
@@ -795,6 +838,63 @@ class IsolationTests(unittest.TestCase):
                                         and "test_*.py" in call.args[0]
                                         for call in command.call_args_list))
 
+    def test_e05_explicit_actual_schema_regression_is_required_and_isolated(self):
+        target = {"pin": "7" * 40, "e02_active": True, "e03_active": True,
+                  "e04_active": True, "e05_active": True, "e02_product_revisions": ["d" * 40]}
+        for mode in ("pass", "fail", "missing", "symlink", "inactive"):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as tmp, \
+                    patch.dict(os.environ, {"RUNNER_TEMP": tmp, "GITHUB_SHA": "c" * 40,
+                                            "CENTRAL_CI_TOKEN": "never-pass"}):
+                def checkout(repo, sha, path, token=None):
+                    if repo == "english":
+                        path.mkdir()
+                        return
+                    self.synthetic_content_checkout(repo, sha, path, token)
+                    if repo == "english-content":
+                        integration = path / "tests" / "integration"
+                        integration.mkdir(parents=True)
+                        for name in ("foundation_authority.py", "test_foundation_recipe_authority.py",
+                                     "exam_authority.py", "test_exam_composition.py",
+                                     "test_audio_alignment.py"):
+                            (integration / name).touch()
+                        e05 = integration / "test_structured_facts.py"
+                        if mode == "symlink":
+                            e05.symlink_to(integration / "test_exam_composition.py")
+                        elif mode not in ("missing", "inactive"):
+                            e05.touch()
+                def execute(args, *unused, **kwargs):
+                    return not (mode == "fail" and "test_structured_facts.py" in args)
+                with patch.object(ci, "checkout", side_effect=checkout) as checked, \
+                        patch.object(ci, "command", side_effect=execute) as command:
+                    selected = {**target, "e05_active": mode != "inactive"}
+                    if mode in ("missing", "symlink"):
+                        with self.assertRaises(ci.Blocked):
+                            ci.verify("english-content", "a" * 40, selected,
+                                      "content-quality", "secret")
+                        command.assert_not_called()
+                        continue
+                    self.assertEqual(ci.verify("english-content", "a" * 40, selected,
+                                              "content-quality", "secret"),
+                                     "FAIL" if mode == "fail" else "PASS")
+                    self.assertIn(("english-action", "7" * 40),
+                                  [call.args[:2] for call in checked.call_args_list])
+                    calls = [call for call in command.call_args_list
+                             if "test_structured_facts.py" in call.args[0]]
+                    if mode == "inactive":
+                        self.assertEqual(calls, [])
+                    else:
+                        self.assertEqual(len(calls), 1)
+                        self.assertEqual(calls[0].kwargs["expected_tests"], 23)
+                        self.assertNotIn("CENTRAL_CI_TOKEN", calls[0].kwargs["env"])
+                        roots = {call.args[1]: str(call.args[2]) for call in checked.call_args_list
+                                 if call.args[0] == "english"}
+                        self.assertEqual(json.loads(calls[0].kwargs["env"]["ENGLISH_PRODUCT_AUTHORITY_ROOTS"]), roots)
+                        self.assertTrue(any("test_audio_alignment.py" in call.args[0]
+                                            for call in command.call_args_list))
+                    self.assertTrue(any("tests/integration" in call.args[0]
+                                        and "test_*.py" in call.args[0]
+                                        for call in command.call_args_list))
+
     def test_missing_invalid_or_symlinked_consumer_schema_root_blocks(self):
         for kind in ("missing", "file", "symlink"):
             with self.subTest(kind=kind), tempfile.TemporaryDirectory() as tmp, \
@@ -871,6 +971,50 @@ class IsolationTests(unittest.TestCase):
                 self.assertFalse(ci.command([sys.executable, "-c", script], Path(tmp),
                                             test_counts=counts, expected_tests=9))
             self.assertEqual(counts[0]["tests"], 9)
+            self.assertEqual(counts[0][key], 1)
+            self.assertEqual(output.getvalue(), "")
+
+    def test_zero_or_unexpected_e05_discovery_is_blocked(self):
+        for total in (0, 22, 24):
+            script = ("import sys; print('private output'); "
+                      f"print('Ran {total} tests in 0.01s', file=sys.stderr); "
+                      "print('OK', file=sys.stderr)")
+            counts = []
+            with self.subTest(total=total), tempfile.TemporaryDirectory() as tmp, \
+                    contextlib.redirect_stdout(io.StringIO()) as output:
+                with self.assertRaisesRegex(ci.Blocked, "Unexpected unittest discovery count"):
+                    ci.command([sys.executable, "-c", script], Path(tmp),
+                               test_counts=counts, expected_tests=23)
+            self.assertEqual(counts, [])
+            self.assertEqual(output.getvalue(), "")
+
+    def test_e05_assertion_failure_preserves_numeric_counts_without_private_output(self):
+        script = ("import sys; print('private stdout'); "
+                  "print('private stderr', file=sys.stderr); "
+                  "print('Ran 23 tests in 0.01s', file=sys.stderr); "
+                  "print('FAILED (failures=1)', file=sys.stderr); sys.exit(1)")
+        counts = []
+        with tempfile.TemporaryDirectory() as tmp, \
+                contextlib.redirect_stdout(io.StringIO()) as output:
+            self.assertFalse(ci.command([sys.executable, "-c", script], Path(tmp),
+                                        test_counts=counts, expected_tests=23))
+        self.assertEqual(counts, [{"tests": 23, "skipped": 0,
+                                   "failures": 1, "errors": 0}])
+        self.assertEqual(output.getvalue(), "")
+
+    def test_e05_skips_and_reported_failures_block_success(self):
+        for summary, key in (("OK (skipped=1)", "skipped"),
+                             ("FAILED (failures=1)", "failures"),
+                             ("FAILED (errors=1)", "errors")):
+            script = ("import sys; print('private output'); "
+                      "print('Ran 23 tests in 0.01s', file=sys.stderr); "
+                      f"print({summary!r}, file=sys.stderr)")
+            counts = []
+            with self.subTest(key=key), tempfile.TemporaryDirectory() as tmp, \
+                    contextlib.redirect_stdout(io.StringIO()) as output:
+                self.assertFalse(ci.command([sys.executable, "-c", script], Path(tmp),
+                                            test_counts=counts, expected_tests=23))
+            self.assertEqual(counts[0]["tests"], 23)
             self.assertEqual(counts[0][key], 1)
             self.assertEqual(output.getvalue(), "")
 

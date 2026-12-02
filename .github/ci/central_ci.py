@@ -163,6 +163,12 @@ def revision_targets(target, history):
     fields = {"e02_from", "e02_pin", "e02_product_revisions"}
     e03_fields = {"e03_from", "e03_pin"}
     e04_fields = {"e04_from", "e04_pin"}
+    e05_fields = {"e05_from", "e05_pin"}
+    if e05_fields.intersection(target):
+        if not e05_fields.issubset(target):
+            raise Blocked("Incomplete E05 adoption configuration")
+        if not e04_fields.issubset(target):
+            raise Blocked("E05 adoption requires E04 history configuration")
     if e04_fields.intersection(target):
         if not e04_fields.issubset(target):
             raise Blocked("Incomplete E04 adoption configuration")
@@ -205,6 +211,14 @@ def revision_targets(target, history):
             adopted = {**adopted, "pin": pin_e04, "e04_active": True}
             for sha in history[history.index(adoption_e04):]:
                 result[sha] = adopted
+            if e05_fields.intersection(target):
+                adoption_e05 = valid_sha(target["e05_from"])
+                pin_e05 = valid_sha(target["e05_pin"])
+                if adoption_e05 not in history or history.index(adoption_e05) <= history.index(adoption_e04):
+                    raise Blocked("E05 adoption SHA absent or out of order in verified main history")
+                adopted = {**adopted, "pin": pin_e05, "e05_active": True}
+                for sha in history[history.index(adoption_e05):]:
+                    result[sha] = adopted
     return result
 
 
@@ -366,6 +380,8 @@ def verify(repo, sha, target, suite, token):
                 required.extend(("exam_authority.py", "test_exam_composition.py"))
             if target.get("e04_active"):
                 required.append("test_audio_alignment.py")
+            if target.get("e05_active"):
+                required.append("test_structured_facts.py")
             for filename in required:
                 regression_path = source / "tests" / "integration" / filename
                 if not regression_path.is_file() or regression_path.is_symlink():
@@ -388,6 +404,7 @@ def verify(repo, sha, target, suite, token):
         env["RUNNER_TEMP"] = str(root)
         regression_command = None
         e04_command = None
+        e05_command = None
         private_command = None
         if suite == "spec-validation":
             spec_command = [str(python), "-m", "english_action.english.spec_validate",
@@ -408,6 +425,10 @@ def verify(repo, sha, target, suite, token):
                 e04_command = [str(python), "-m", "unittest", "discover",
                                "-s", "tests/integration", "-p", "test_audio_alignment.py", "-v"]
                 commands.append(e04_command)
+            if repo == "english-content" and target.get("e05_active"):
+                e05_command = [str(python), "-m", "unittest", "discover",
+                               "-s", "tests/integration", "-p", "test_structured_facts.py", "-v"]
+                commands.append(e05_command)
             private_command = [str(python), "-m", "unittest", "discover",
                                "-s", "tests/integration", "-p", "test_*.py", "-v"]
             commands.append(private_command)
@@ -426,9 +447,10 @@ def verify(repo, sha, target, suite, token):
             env=({**env, "ENGLISH_CONTENT_SCHEMA_ROOT": str(schema_root)}
                  if args is regression_command else
                  {**env, "ENGLISH_PRODUCT_AUTHORITY_ROOTS": json.dumps(product_roots)}
-                 if args is private_command and product_roots else env),
+                 if (args is private_command or args is e05_command) and product_roots else env),
             test_counts=counts if args[1:3] == ["-m", "unittest"] else None,
-            expected_tests=9 if args is regression_command else 21 if args is e04_command else None,
+            expected_tests=(9 if args is regression_command else 21 if args is e04_command
+                            else 23 if args is e05_command else None),
         ) for args in commands]
         if counts:
             print(json.dumps({"repository": f"{CONFIG['owner']}/{repo}",
