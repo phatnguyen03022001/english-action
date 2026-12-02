@@ -2,6 +2,7 @@ import contextlib
 import io
 import json
 import os
+import re
 from pathlib import Path
 import sys
 import tempfile
@@ -1860,6 +1861,25 @@ class WorkflowBoundaryTests(unittest.TestCase):
         self.assertIn("source_sha:", workflow)
         self.assertIn("if: github.event_name == 'push'", caller)
         self.assertIn("uses: ./.github/workflows/central-private-ci.yml", caller)
+
+    def test_central_concurrency_serializes_only_the_shared_job_without_replacement(self):
+        workflows = ci.ROOT.parent / "workflows"
+        central = (workflows / "central-private-ci.yml").read_text()
+        self.assertIn(
+            "  verify-private-revisions:\n"
+            "    if: github.ref == 'refs/heads/main'\n"
+            "    concurrency:\n"
+            "      group: central-private-ci-" + "$" + "{{ github.repository }}-" + "$" + "{{ github.ref }}\n"
+            "      cancel-in-progress: false\n"
+            "      queue: max\n",
+            central,
+        )
+        for path in workflows.glob("*.yml"):
+            with self.subTest(workflow=path.name):
+                workflow = path.read_text()
+                expected = 1 if path.name == "central-private-ci.yml" else 0
+                self.assertEqual(len(re.findall(r"(?m)^\s*concurrency:", workflow)), expected)
+                self.assertEqual(len(re.findall(r"(?m)^\s*queue:", workflow)), expected)
 
     def test_central_discovery_only_targets_the_two_authorized_repositories(self):
         self.assertEqual(set(ci.CONFIG["targets"]), {"english", "english-content"})
