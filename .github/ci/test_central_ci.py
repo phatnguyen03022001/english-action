@@ -152,6 +152,38 @@ class RecoveryTests(unittest.TestCase):
         self.assertEqual([r[4] for r in self.api.results[1::2]],
                          [("a" if n < 3 else "f") * 40 for n in range(5)])
 
+    def test_e03_adoption_preserves_f01_and_e02_immutable_pins(self):
+        self.target.update(e02_from="c" * 40, e02_pin="f" * 40,
+                           e02_product_revisions=["b" * 40],
+                           e03_from="e" * 40, e03_pin="9" * 40)
+        targets = ci.revision_targets(self.target, self.api.hist)
+        self.assertEqual([targets[sha]["pin"] for sha in self.api.hist],
+                         ["a" * 40, "a" * 40, "f" * 40, "f" * 40, "9" * 40])
+        self.assertEqual([targets[sha].get("e03_active", False) for sha in self.api.hist],
+                         [False, False, False, False, True])
+        self.assertTrue(targets[self.api.hist[-1]]["e02_active"])
+        self.api.status_map = {
+            sha: [status(suite, pin=targets[sha]["pin"]) for suite in self.target["suites"]]
+            for sha in self.api.hist
+        }
+        self.assertEqual(ci.select_work(self.api, "english-content", self.target,
+                                        "", "ci[bot]"), [])
+        self.api.status_map[self.api.hist[-1]] = [status(suite, pin="f" * 40)
+                                                for suite in self.target["suites"]]
+        self.assertEqual(ci.select_work(self.api, "english-content", self.target, "", "ci[bot]"),
+                         [(self.api.hist[-1], self.target["suites"])])
+
+    def test_e03_missing_or_out_of_order_adoption_fails_closed(self):
+        self.target.update(e02_from="d" * 40, e02_pin="f" * 40,
+                           e02_product_revisions=["b" * 40], e03_pin="9" * 40)
+        with self.assertRaises(ci.Blocked):
+            ci.revision_targets(self.target, self.api.hist)
+        for adoption in ("0" * 40, "c" * 40, "d" * 40):
+            with self.subTest(adoption=adoption):
+                self.target["e03_from"] = adoption
+                with self.assertRaises(ci.Blocked):
+                    ci.revision_targets(self.target, self.api.hist)
+
     def test_e02_unverified_product_revision_blocks_before_private_execution(self):
         self.target.update(e02_from="d" * 40, e02_pin="f" * 40,
                            e02_product_revisions=["0" * 40])

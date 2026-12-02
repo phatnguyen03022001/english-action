@@ -161,7 +161,10 @@ def current_head_gate(api, repo, head, target, creator, workflow_sha):
 def revision_targets(target, history):
     """Bind exact consumer revisions to their adopted Engine, not the latest pin."""
     fields = {"e02_from", "e02_pin", "e02_product_revisions"}
+    e03_fields = {"e03_from", "e03_pin"}
     if not fields.intersection(target):
+        if e03_fields.intersection(target):
+            raise Blocked("E03 adoption requires E02 history configuration")
         return dict.fromkeys(history, target)
     if not fields.issubset(target):
         raise Blocked("Incomplete E02 adoption configuration")
@@ -177,7 +180,18 @@ def revision_targets(target, history):
         raise Blocked("E02 adoption SHA absent from verified main history")
     index = history.index(adoption)
     current = {**target, "pin": pin, "e02_active": True}
-    return {sha: (target if n < index else current) for n, sha in enumerate(history)}
+    result = {sha: (target if n < index else current) for n, sha in enumerate(history)}
+    if e03_fields.intersection(target):
+        if not e03_fields.issubset(target):
+            raise Blocked("Incomplete E03 adoption configuration")
+        adoption_e03 = valid_sha(target["e03_from"])
+        pin_e03 = valid_sha(target["e03_pin"])
+        if adoption_e03 not in history or history.index(adoption_e03) <= index:
+            raise Blocked("E03 adoption SHA absent or out of order in verified main history")
+        adopted = {**current, "pin": pin_e03, "e03_active": True}
+        for sha in history[history.index(adoption_e03):]:
+            result[sha] = adopted
+    return result
 
 
 def historical_audit(api, repo, target, history, creator, workflow_sha):
@@ -333,10 +347,13 @@ def verify(repo, sha, target, suite, token):
                 raise Blocked("Pinned Engine F01 regression unavailable; details redacted")
         product_roots = {}
         if repo == "english-content" and suite == "content-quality" and target.get("e02_active"):
-            for filename in ("foundation_authority.py", "test_foundation_recipe_authority.py"):
+            required = ["foundation_authority.py", "test_foundation_recipe_authority.py"]
+            if target.get("e03_active"):
+                required.extend(("exam_authority.py", "test_exam_composition.py"))
+            for filename in required:
                 regression_path = source / "tests" / "integration" / filename
                 if not regression_path.is_file() or regression_path.is_symlink():
-                    raise Blocked("E02 private integration unavailable; details redacted")
+                    raise Blocked("Required version-bound private integration unavailable; details redacted")
             for n, revision in enumerate(target["e02_product_revisions"]):
                 product = root / f"product-authority-{n}"
                 checkout("english", valid_sha(revision), product, token)
