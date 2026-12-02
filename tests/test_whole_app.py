@@ -405,6 +405,75 @@ class WholeAppTest(unittest.TestCase):
         self.assertEqual(sum(d["code"] == "STRUCTURED_CHART_SHAPE"
                              for d in result["diagnostics"]), 1)
 
+    def assert_limit_invariance(self, records, status, affected, **kwargs):
+        full = self.check(records, limit=256, **kwargs)
+        self.assertEqual(full["status"], status, full)
+        self.assertEqual(set(full["affected"]), set(affected), full)
+        self.assertFalse(full["truncated"], full)
+        for limit in (1, 2, 3, 16, 256):
+            with self.subTest(limit=limit):
+                result = self.check(records, limit=limit, **kwargs)
+                self.assertEqual(set(result), {"status", "diagnostics", "affected",
+                                               "publicationEligible", "truncated"})
+                self.assertEqual(result["status"], status, result)
+                self.assertEqual(result["affected"], full["affected"], result)
+                self.assertFalse(result["publicationEligible"], result)
+                self.assertEqual(len(result["diagnostics"]), min(limit, len(full["diagnostics"])))
+                self.assertEqual(result["truncated"], len(full["diagnostics"]) > limit)
+                self.assertEqual(result, self.check(records, limit=limit, **kwargs))
+        return full
+
+    def test_diagnostic_limit_mixed_precedence_and_dependency_invariance(self):
+        source = stimulus()
+        source["content"] = {"kind": "chart_facts", "categories": ["A", "B"],
+                             "series": [{"label": "series", "values": [1]}]}
+        unrelated = stimulus()
+        unrelated["id"] = "st_unrelated"
+        for records, first_status in (
+            ([item(), source, answer(), unrelated], "BLOCKED"),
+            ([source, item(), answer(), unrelated], "FAIL"),
+        ):
+            with self.subTest(first_status=first_status):
+                kwargs = {"trusted_foundation_authorities": ()}
+                result = self.assert_limit_invariance(
+                    records, "FAIL", {"st_test", "itm_test", "ast_test"}, **kwargs)
+                self.assertIn("STRUCTURED_CHART_SHAPE", codes(result))
+                self.assertIn("PRODUCT_RECIPE_AUTHORITY_UNVERIFIED", codes(result))
+                self.assertEqual(self.check(records, limit=1, **kwargs)
+                                 ["diagnostics"][0]["status"], first_status)
+
+    def test_diagnostic_limit_pass_blocked_and_fail_only(self):
+        records = [stimulus(), item(), answer()]
+        self.assert_limit_invariance(records, "PASS", set())
+        self.assert_limit_invariance(records, "BLOCKED", set(), require_eligibility=True)
+        for n in (1, 3):
+            invalid = []
+            for i in range(n):
+                source = stimulus()
+                source["id"] = f"st_invalid_{i}"
+                source["dependencies"] = [ref("stimulus", "st_absent")]
+                invalid.append(source)
+            full = self.assert_limit_invariance(
+                invalid, "FAIL", {r["id"] for r in invalid})
+            self.assertEqual(len(full["diagnostics"]), n)
+
+    def test_diagnostic_limit_schema_preflight_keeps_structural_fail_closed(self):
+        records = [stimulus(), stimulus()]
+        for n, record in enumerate(records):
+            record["id"] = f"st_schema_{n}"
+            del record["schemaVersion"]
+        self.assert_limit_invariance(records, "FAIL", {"st_schema_0", "st_schema_1"})
+        self.assertEqual(self.check(records, limit=1)["diagnostics"][0]["code"],
+                         "SCHEMA_INVALID")
+
+    def test_invalid_diagnostic_limits_fail_closed(self):
+        for limit in (0, -1, 4097, True, False, 1.0, "1", None):
+            with self.subTest(limit=limit):
+                result = self.check([stimulus()], limit=limit)
+                self.assertEqual(result["status"], "FAIL")
+                self.assertEqual(codes(result), {"INPUT_LIMIT"})
+                self.assertFalse(result["publicationEligible"])
+
 
 if __name__ == "__main__":
     unittest.main()

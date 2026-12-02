@@ -228,6 +228,7 @@ class _Validation:
         self.by_id: dict[str, set[tuple]] = defaultdict(set)
         self.parents: dict[tuple, set[tuple]] = defaultdict(set)
         self.cycle_edges: dict[tuple, set[tuple]] = defaultdict(set)
+        self.status = "PASS"
         self.issues: list[dict] = []
         self.dropped = 0
         self.affected: set[str] = set()
@@ -249,16 +250,21 @@ class _Validation:
         return _key(record) or self.media_keys.get(id(record))
 
     def add(self, code: str, record: dict, path: str, *, blocked: bool = False) -> None:
+        # Diagnostic capacity must never limit correctness or invalidation.
+        if blocked:
+            if self.status == "PASS":
+                self.status = "BLOCKED"
+        else:
+            self.status = "FAIL"
+            self.affected.add(_label(record))
+            key = self.record_key(record)
+            if key is not None:
+                self.affected_keys.add(key)
         if len(self.issues) >= self.limit:
             self.dropped += 1
             return
         self.issues.append(_diagnostic("BLOCKED" if blocked else "FAIL",
                                         code, _label(record), path))
-        if not blocked:
-            self.affected.add(_label(record))
-            key = self.record_key(record)
-            if key is not None:
-                self.affected_keys.add(key)
 
     def make_index(self) -> None:
         for i, record in enumerate([*self.external, *self.records]):
@@ -869,25 +875,35 @@ def validate_whole_app(records: list[dict], *, schemas: WholeAppSchemas,
                                 _label(record), "canonical_records")],
                     "affected": [], "publicationEligible": False, "truncated": False}
     diagnostics = []
+    affected = set()
+    truncated = False
     for index, record in enumerate(records):
         if not isinstance(record, dict) or record.get("kind") not in KINDS:
-            diagnostics.append(_diagnostic("FAIL", "SCHEMA_INVALID", "",
-                                           f"records/{index}/kind"))
+            if len(diagnostics) < limit:
+                diagnostics.append(_diagnostic("FAIL", "SCHEMA_INVALID", "",
+                                               f"records/{index}/kind"))
+            else:
+                truncated = True
             continue
         try:
             errors = schemas.errors(record)
         except Exception:
             errors = [None]
-        for error in errors[:4]:
-            path = "/".join(map(str, error.absolute_path)) if error is not None else ""
-            diagnostics.append(_diagnostic("FAIL", "SCHEMA_INVALID",
-                                           _label(record), f"records/{index}/{path}"))
-        if len(diagnostics) >= limit:
-            break
+        if errors:
+            entity = _label(record)
+            if entity:
+                affected.add(entity)
+            # Preserve the per-record cap, while reporting all omitted diagnostics.
+            capacity = min(4, limit - len(diagnostics))
+            truncated |= len(errors) > capacity
+            for error in errors[:capacity]:
+                path = "/".join(map(str, error.absolute_path)) if error is not None else ""
+                diagnostics.append(_diagnostic("FAIL", "SCHEMA_INVALID",
+                                               entity, f"records/{index}/{path}"))
     if diagnostics:
-        return {"status": "FAIL", "diagnostics": diagnostics[:limit],
-                "affected": sorted({d["entity"] for d in diagnostics if d["entity"]}),
-                "publicationEligible": False, "truncated": len(diagnostics) > limit}
+        return {"status": "FAIL", "diagnostics": diagnostics,
+                "affected": sorted(affected),
+                "publicationEligible": False, "truncated": truncated}
     state = _Validation(records, list(canonical_records),
                         candidate_records=tuple(candidate_records), batch_id=batch_id,
                         trusted_product_refs=set(trusted_product_refs),
@@ -910,8 +926,6 @@ def validate_whole_app(records: list[dict], *, schemas: WholeAppSchemas,
     state.check_authority()
     diagnostics = sorted(state.issues, key=lambda d: (d["status"] != "FAIL",
                                  d["code"], d["entity"], d["path"]))[:limit]
-    status = "FAIL" if any(d["status"] == "FAIL" for d in diagnostics) else (
-        "BLOCKED" if diagnostics else "PASS")
-    return {"status": status, "diagnostics": diagnostics,
+    return {"status": state.status, "diagnostics": diagnostics,
             "affected": sorted(state.affected), "publicationEligible": False,
             "truncated": state.dropped > 0}
