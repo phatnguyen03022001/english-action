@@ -17,6 +17,12 @@
       "suites": [
         "content-quality",
         "spawn-draft"
+      ],
+      "e02_from": "812efbb6c5121b7c5d8da7c2308f4f924e47f273",
+      "e02_pin": "bb44e53776bd520a61b1fba03eba1a31cf5d1efd",
+      "e02_product_revisions": [
+        "9edbd5cdb6cc531f0f18bfd9d783d2f9890e5112",
+        "a708837ba70b73deda0e9a88ef00f22bd36dc11d"
       ]
     }
   }

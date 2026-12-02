@@ -118,6 +118,55 @@ class RecoveryTests(unittest.TestCase):
                        [(self.api.hist[0], ["content-quality"])])
             verify.assert_not_called()
 
+    def test_e02_adoption_keeps_old_pin_statuses_and_new_pin_statuses_distinct(self):
+        self.target.update(e02_from="d" * 40, e02_pin="f" * 40,
+                           e02_product_revisions=["b" * 40])
+        self.api.status_map = {
+            sha: [status(suite, pin=("a" if n < 3 else "f") * 40)
+                  for suite in self.target["suites"]]
+            for n, sha in enumerate(self.api.hist)
+        }
+        self.assertEqual(ci.select_work(self.api, "english-content", self.target,
+                                        "", "ci[bot]"), [])
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(ci.historical_audit(self.api, "english-content", self.target,
+                                                 self.api.hist, "ci[bot]", "b" * 40), "PASS")
+        # An old-pin result cannot substitute for the current E02 result.
+        self.api.status_map[self.api.hist[-1]] = [status("one"), status("two")]
+        self.assertEqual(ci.select_work(self.api, "english-content", self.target, "", "ci[bot]"),
+                         [(self.api.hist[-1], ["one", "two"])])
+
+    def test_e02_adoption_runs_and_attributes_exact_engine_by_revision(self):
+        self.target.update(e02_from="d" * 40, e02_pin="f" * 40,
+                           e02_product_revisions=["b" * 40])
+        self.target["suites"] = ["content-quality"]
+        observed = []
+        def verify(repo, sha, target, suite, token):
+            observed.append((sha, target["pin"], target.get("e02_active", False)))
+            return "PASS"
+        with patch.object(ci, "verify", side_effect=verify), patch.object(ci, "record"):
+            self.assertFalse(ci.run(self.api, "english-content", self.target,
+                                    [(sha, ["content-quality"]) for sha in self.api.hist]))
+        self.assertEqual(observed, [(sha, ("a" if n < 3 else "f") * 40, n >= 3)
+                                    for n, sha in enumerate(self.api.hist)])
+        self.assertEqual([r[4] for r in self.api.results[1::2]],
+                         [("a" if n < 3 else "f") * 40 for n in range(5)])
+
+    def test_e02_unverified_product_revision_blocks_before_private_execution(self):
+        self.target.update(e02_from="d" * 40, e02_pin="f" * 40,
+                           e02_product_revisions=["0" * 40])
+        with patch.object(ci, "verify") as verify, patch.object(ci, "record"):
+            self.assertTrue(ci.run(self.api, "english-content", self.target,
+                                   [(self.api.hist[-1], ["content-quality"])]))
+            verify.assert_not_called()
+        self.assertEqual(self.api.results[-1][3], "BLOCKED")
+
+    def test_e02_missing_adoption_sha_is_not_silently_exempt(self):
+        self.target.update(e02_from="0" * 40, e02_pin="f" * 40,
+                           e02_product_revisions=["b" * 40])
+        with self.assertRaises(ci.Blocked):
+            ci.select_work(self.api, "english-content", self.target, "", "ci[bot]")
+
     def test_manual_reruns_full_sha_even_when_it_passed(self):
         sha = self.api.hist[0]
         self.api.status_map[sha] = [status("one"), status("two")]
@@ -587,6 +636,40 @@ class IsolationTests(unittest.TestCase):
         self.assertEqual(evidence["check_outcomes"], ["PASS"] * 4)
         self.assertEqual([count["tests"] for count in evidence["test_counts"]],
                          [7, 9, 7])
+
+    def test_e02_exact_product_checkouts_are_scoped_to_private_tests(self):
+        revisions = ["d" * 40, "e" * 40]
+        def checkout(repo, sha, path, token=None):
+            if repo == "english":
+                path.mkdir()
+            else:
+                self.synthetic_content_checkout(repo, sha, path, token)
+                if repo == "english-content":
+                    regression = path / "tests" / "integration" / "test_foundation_recipe_authority.py"
+                    regression.parent.mkdir(parents=True)
+                    regression.touch()
+                    (regression.parent / "foundation_authority.py").touch()
+        with tempfile.TemporaryDirectory() as tmp, \
+                patch.dict(os.environ, {"RUNNER_TEMP": tmp, "GITHUB_SHA": "c" * 40,
+                                        "CENTRAL_CI_TOKEN": "never-pass",
+                                        "ENGLISH_PRODUCT_AUTHORITY_ROOTS": "untrusted"}), \
+                patch.object(ci, "checkout", side_effect=checkout) as checked, \
+                patch.object(ci, "command", return_value=True) as execute:
+            self.assertEqual(ci.verify("english-content", "a" * 40,
+                {"pin": "b" * 40, "e02_active": True, "e02_product_revisions": revisions},
+                "content-quality", "secret"), "PASS")
+            product_checkouts = [call for call in checked.call_args_list
+                                 if call.args[0] == "english"]
+            self.assertEqual([call.args[1] for call in product_checkouts], revisions)
+            self.assertTrue(all(call.args[3] == "secret" for call in product_checkouts))
+            roots = {call.args[1]: str(call.args[2]) for call in product_checkouts}
+            for call in execute.call_args_list[2:]:
+                env = call.kwargs["env"]
+                self.assertNotIn("CENTRAL_CI_TOKEN", env)
+                if "tests/integration" in call.args[0]:
+                    self.assertEqual(json.loads(env["ENGLISH_PRODUCT_AUTHORITY_ROOTS"]), roots)
+                else:
+                    self.assertNotIn("ENGLISH_PRODUCT_AUTHORITY_ROOTS", env)
 
     def test_missing_invalid_or_symlinked_consumer_schema_root_blocks(self):
         for kind in ("missing", "file", "symlink"):

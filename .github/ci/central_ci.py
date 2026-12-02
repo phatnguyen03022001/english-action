@@ -158,14 +158,37 @@ def current_head_gate(api, repo, head, target, creator, workflow_sha):
     return result
 
 
+def revision_targets(target, history):
+    """Bind exact consumer revisions to their adopted Engine, not the latest pin."""
+    fields = {"e02_from", "e02_pin", "e02_product_revisions"}
+    if not fields.intersection(target):
+        return dict.fromkeys(history, target)
+    if not fields.issubset(target):
+        raise Blocked("Incomplete E02 adoption configuration")
+    adoption = valid_sha(target["e02_from"])
+    pin = valid_sha(target["e02_pin"])
+    revisions = target["e02_product_revisions"]
+    if (not isinstance(revisions, list) or not revisions
+            or len(set(revisions)) != len(revisions)):
+        raise Blocked("Invalid E02 product revision configuration")
+    for revision in revisions:
+        valid_sha(revision)
+    if adoption not in history:
+        raise Blocked("E02 adoption SHA absent from verified main history")
+    index = history.index(adoption)
+    current = {**target, "pin": pin, "e02_active": True}
+    return {sha: (target if n < index else current) for n, sha in enumerate(history)}
+
+
 def historical_audit(api, repo, target, history, creator, workflow_sha):
+    targets = revision_targets(target, history)
     failures = []
     blocked = incomplete = 0
     for sha in history[:-1]:
         latest = latest_by_context(api.statuses(repo, sha))
         for suite in target["suites"]:
             item = latest.get(CONTEXT + suite)
-            outcome = trusted_outcome(item, target["pin"], creator)
+            outcome = trusted_outcome(item, targets[sha]["pin"], creator)
             if outcome == "FAIL":
                 failures.append((sha, suite, item))
             elif outcome == "BLOCKED":
@@ -176,7 +199,7 @@ def historical_audit(api, repo, target, history, creator, workflow_sha):
         print(json.dumps({"kind": "HISTORICAL_TEST_FAILURE",
                           "repository": f"{CONFIG['owner']}/{repo}",
                           "source_sha": sha, "suite": suite,
-                          "pin": target["pin"],
+                          "pin": targets[sha]["pin"],
                           "workflow_sha": item["description"].split()[1][3:],
                           "diagnostic_run": item["target_url"], "outcome": "FAIL"},
                          sort_keys=True), flush=True)
@@ -185,6 +208,7 @@ def historical_audit(api, repo, target, history, creator, workflow_sha):
     print(json.dumps({"kind": "HISTORICAL_COMPATIBILITY_AUDIT",
                       "repository": f"{CONFIG['owner']}/{repo}",
                       "workflow_sha": workflow_sha, "pin": target["pin"],
+                      "pins": sorted({entry["pin"] for entry in targets.values()}),
                       "outcome": result, "failed_suites": len(failures),
                       "blocked_suites": blocked, "incomplete_suites": incomplete},
                      sort_keys=True), flush=True)
@@ -193,6 +217,7 @@ def historical_audit(api, repo, target, history, creator, workflow_sha):
 
 def select_work(api, repo, target, manual_sha, creator, *, history=None, workflow_sha=None):
     history = api.history(repo, target) if history is None else history
+    targets = revision_targets(target, history)
     if manual_sha:
         valid_sha(manual_sha)
         if manual_sha not in history:
@@ -202,11 +227,11 @@ def select_work(api, repo, target, manual_sha, creator, *, history=None, workflo
     # immutable revision (oldest first) in the remaining bounded slots.
     latest = history[-1]
     pending = [suite for suite in target["suites"]
-               if suite not in completed_suites(api.statuses(repo, latest), target, creator,
+               if suite not in completed_suites(api.statuses(repo, latest), targets[latest], creator,
                                                workflow_sha)]
     work = [(latest, pending)] if pending else []
     for sha in history[:-1]:
-        done = completed_suites(api.statuses(repo, sha), target, creator)
+        done = completed_suites(api.statuses(repo, sha), targets[sha], creator)
         missing = [suite for suite in target["suites"] if suite not in done]
         if missing:
             work.append((sha, missing))
@@ -306,6 +331,16 @@ def verify(repo, sha, target, suite, token):
                 raise Blocked("Actual consumer schemas unavailable; details redacted")
             if not regression.is_file():
                 raise Blocked("Pinned Engine F01 regression unavailable; details redacted")
+        product_roots = {}
+        if repo == "english-content" and suite == "content-quality" and target.get("e02_active"):
+            for filename in ("foundation_authority.py", "test_foundation_recipe_authority.py"):
+                regression_path = source / "tests" / "integration" / filename
+                if not regression_path.is_file() or regression_path.is_symlink():
+                    raise Blocked("E02 private integration unavailable; details redacted")
+            for n, revision in enumerate(target["e02_product_revisions"]):
+                product = root / f"product-authority-{n}"
+                checkout("english", valid_sha(revision), product, token)
+                product_roots[revision] = str(product)
         # A venv for every suite avoids pin/dependency bleed between consumers.
         python = root / "venv/bin/python"
         for args in ([sys.executable, "-m", "venv", str(root / "venv")],
@@ -314,10 +349,12 @@ def verify(repo, sha, target, suite, token):
             if not command(args, root):
                 raise Blocked("Pinned tool installation failed; details redacted")
         env = clean_env()
+        env.pop("ENGLISH_PRODUCT_AUTHORITY_ROOTS", None)
         if suite == "content-quality":
             env.pop("ENGLISH_CONTENT_SCHEMA_ROOT", None)
         env["RUNNER_TEMP"] = str(root)
         regression_command = None
+        private_command = None
         if suite == "spec-validation":
             spec_command = [str(python), "-m", "english_action.english.spec_validate",
                             "--root", str(source)]
@@ -333,8 +370,9 @@ def verify(repo, sha, target, suite, token):
                 regression_command = [str(python), "-m", "unittest", "discover",
                                       "-s", str(regression.parent), "-p", regression.name, "-v"]
                 commands.append(regression_command)
-            commands.append([str(python), "-m", "unittest", "discover",
-                             "-s", "tests/integration", "-p", "test_*.py", "-v"])
+            private_command = [str(python), "-m", "unittest", "discover",
+                               "-s", "tests/integration", "-p", "test_*.py", "-v"]
+            commands.append(private_command)
         elif suite == "spawn-draft":
             commands = [
                 [str(python), "-m", "unittest", "discover", "-s", str(engine / "tests"), "-p", "test_spawn.py", "-v"],
@@ -348,7 +386,9 @@ def verify(repo, sha, target, suite, token):
         outcomes = [command(
             args, source,
             env=({**env, "ENGLISH_CONTENT_SCHEMA_ROOT": str(schema_root)}
-                 if args is regression_command else env),
+                 if args is regression_command else
+                 {**env, "ENGLISH_PRODUCT_AUTHORITY_ROOTS": json.dumps(product_roots)}
+                 if args is private_command and product_roots else env),
             test_counts=counts if args[1:3] == ["-m", "unittest"] else None,
             expected_tests=9 if args is regression_command else None,
         ) for args in commands]
@@ -378,6 +418,8 @@ def run(api, repo, target, work, *, head_sha=None, history=None):
     bad = False
     history = api.history(repo, target) if history is None else history
     head_sha = history[-1] if head_sha is None else head_sha
+    targets = revision_targets(target, history)
+    product_history = None
     locked = lock_revisions(api, repo, target, history=history)
     f01_from = target.get("f01_from")
     if f01_from is None:
@@ -389,21 +431,27 @@ def run(api, repo, target, work, *, head_sha=None, history=None):
         f01_revisions = frozenset(history[history.index(f01_from):])
     for sha, suites in work:
         blocked = False
+        revision_target = targets[sha]
         for suite in suites:
             try:
                 # This also proves statuses:write before executing private code.
-                api.status(repo, sha, suite, "RUNNING", target["pin"])
-                configured = {**target, "product_lock_active": sha in locked,
+                api.status(repo, sha, suite, "RUNNING", revision_target["pin"])
+                configured = {**revision_target, "product_lock_active": sha in locked,
                               "f01_active": sha in f01_revisions}
+                if configured.get("e02_active") and repo == "english-content" and suite == "content-quality":
+                    if product_history is None:
+                        product_history = frozenset(api.history("english", CONFIG["targets"]["english"]))
+                    if not set(configured["e02_product_revisions"]) <= product_history:
+                        raise Blocked("E02 product revision absent from verified product main history")
                 outcome = verify(repo, sha, configured, suite, api.token)
             except Blocked as error:
                 print(f"BLOCKED: {repo} {sha} {suite}; {error}", flush=True)
                 outcome = "BLOCKED"
             try:
-                api.status(repo, sha, suite, outcome, target["pin"])
+                api.status(repo, sha, suite, outcome, revision_target["pin"])
             except Blocked:
                 outcome = "BLOCKED"
-            record(repo, sha, suite, outcome, target["pin"])
+            record(repo, sha, suite, outcome, revision_target["pin"])
             bad |= outcome == "BLOCKED" or (sha == head_sha and outcome != "PASS")
             blocked |= outcome == "BLOCKED"
         if blocked:
@@ -442,7 +490,8 @@ def main():
             bad |= run(api, repo, target, work, head_sha=head, history=history)
             # This gate is independent of work selection, even on a no-op
             # schedule or an explicit manual rerun of an older revision.
-            bad |= current_head_gate(api, repo, head, target, creator, workflow_sha) != "PASS"
+            current_target = revision_targets(target, history)[head]
+            bad |= current_head_gate(api, repo, head, current_target, creator, workflow_sha) != "PASS"
             # Historical test failures are diagnostics; incomplete/untrusted
             # coverage and infrastructure failures are blocking.
             audit = historical_audit(api, repo, target, history, creator, workflow_sha)
