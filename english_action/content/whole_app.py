@@ -348,8 +348,12 @@ class _Validation:
             if "scope" in reference:
                 self.link(record, reference, f"dependencies/{n}", cycle_edge=True)
         if kind in ("foundation_item", "exam_item"):
-            self.link(record, {"scope": "canonical", "targetKind": "answer_spec",
-                               **record["answerSpecRef"]}, "answerSpecRef")
+            answer = self.link(record, {"scope": "canonical", "targetKind": "answer_spec",
+                                        **record["answerSpecRef"]}, "answerSpecRef")
+            if answer is not None and answer.get("itemRef") != {
+                    "scope": "canonical", "targetKind": kind,
+                    "id": record["id"], "revision": record["revision"]}:
+                self.add("ANSWER_ITEM_BINDING", record, "answerSpecRef")
             for n, source in enumerate(record.get("sources", ())):
                 if source["binding"] == "shared":
                     self.link(record, source["ref"], f"sources/{n}/ref", cycle_edge=True)

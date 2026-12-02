@@ -202,6 +202,77 @@ class WholeAppTest(unittest.TestCase):
         bad[2]["itemRef"]["revision"] = 2
         self.assertIn("REFERENCE_REVISION", codes(self.check(bad)))
 
+    def test_borrowed_answer_is_attributed_only_to_borrowing_item(self):
+        owner, spec = item(), answer()
+        borrower = deepcopy(owner)
+        borrower["id"] = "itm_borrower"
+        dependent = stimulus()
+        dependent["id"] = "st_dependent"
+        dependent["dependencies"] = [ref("foundation_item", borrower["id"])]
+        unrelated = stimulus()
+        unrelated["id"] = "st_unrelated"
+        result = self.check([stimulus(), owner, spec, borrower, dependent, unrelated])
+        self.assertEqual(result["status"], "FAIL", result)
+        self.assertEqual(set(result["affected"]), {borrower["id"], dependent["id"]})
+        self.assertEqual([(d["code"], d["entity"], d["path"]) for d in result["diagnostics"]],
+                         [("ANSWER_ITEM_BINDING", borrower["id"], "answerSpecRef")])
+        self.assertFalse(result["publicationEligible"])
+
+    def test_external_answer_requires_exact_canonical_owner(self):
+        owner, spec = item(), answer()
+        self.assertEqual(self.check([stimulus(), owner], canonical_records=(spec,))["status"], "PASS")
+        for field, value in (("scope", "candidate"), ("targetKind", "exam_item"),
+                             ("id", "itm_other"), ("revision", 2)):
+            with self.subTest(field=field):
+                invalid = deepcopy(spec)
+                invalid["itemRef"][field] = value
+                result = self.check([stimulus(), owner], canonical_records=(invalid,))
+                self.assertEqual(result["status"], "FAIL", result)
+                self.assertEqual(result["affected"], [owner["id"]])
+                self.assertEqual(codes(result), {"ANSWER_ITEM_BINDING"})
+                self.assertEqual(result["diagnostics"][0]["path"], "answerSpecRef")
+        invalid = deepcopy(spec)
+        invalid.pop("itemRef")
+        self.assertEqual(codes(self.check([stimulus(), owner], canonical_records=(invalid,))),
+                         {"ANSWER_ITEM_BINDING"})
+
+    def test_shared_stimulus_and_independent_revisions_keep_reciprocal_pairs(self):
+        owner, spec = item(), answer()
+        another, another_spec = deepcopy(owner), deepcopy(spec)
+        another["id"] = "itm_other"
+        another_spec["id"] = "ast_other"
+        another_spec["itemRef"] = ref("foundation_item", another["id"])
+        another["answerSpecRef"]["id"] = another_spec["id"]
+        revised, revised_spec = deepcopy(owner), deepcopy(spec)
+        revised["revision"] = 2
+        revised["answerSpecRef"]["revision"] = revised_spec["revision"] = 3
+        revised_spec["itemRef"]["revision"] = 2
+        records = [stimulus(), owner, spec, another, another_spec, revised, revised_spec]
+        self.assertEqual(self.check(records)["status"], "PASS")
+        revised["answerSpecRef"]["revision"] = 1
+        records.remove(revised_spec)
+        result = self.check(records)
+        self.assertEqual(result["status"], "FAIL", result)
+        self.assertEqual(codes(result), {"ANSWER_ITEM_BINDING"})
+        self.assertEqual(result["affected"], [revised["id"]])
+
+    def test_borrowed_answer_remains_invalid_after_diagnostic_capacity(self):
+        owner, spec = item(), answer()
+        borrower = deepcopy(owner)
+        borrower["id"] = "itm_borrower"
+        early = []
+        for n in range(3):
+            source = stimulus()
+            source["id"] = f"st_invalid_{n}"
+            source["dependencies"] = [ref("stimulus", "st_absent")]
+            early.append(source)
+        full = self.assert_limit_invariance(
+            [*early, stimulus(), owner, spec, borrower], "FAIL",
+            {borrower["id"], *(r["id"] for r in early)})
+        self.assertIn("ANSWER_ITEM_BINDING", codes(full))
+        limited = self.check([*early, stimulus(), owner, spec, borrower], limit=3)
+        self.assertNotIn("ANSWER_ITEM_BINDING", codes(limited))
+
     def test_transitive_invalidation_without_unrelated_items(self):
         other = stimulus()
         other["id"] = "st_other"
