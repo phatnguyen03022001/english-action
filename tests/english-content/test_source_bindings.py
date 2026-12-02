@@ -71,6 +71,28 @@ def pair(kind="foundation_item"):
     return item, answer
 
 
+def synthetic_exam_contracts():
+    # Independent fixed TEST_ONLY contract for source binding tests. It is
+    # unrelated to actual provider rules, and never projected from an item.
+    base = {"owner": "english", "sourcePath": "knowledge/synthetic.md",
+            "sourceCommit": "a" * 40}
+    format_ref = {**base, "locator": "Synthetic L&R format"}
+    profile_ref = {**base, "locator": "Synthetic reading task"}
+    version = {"family": "TOEIC", "formatVariant": "listening_reading",
+               "versionTag": "synthetic:v1", "formatRef": format_ref}
+    return (
+        {"kind": "exam_version", "schemaVersion": 1, **version,
+         "offerings": ["toeic_listening_reading"], "reportingMode": "listening_reading",
+         "sections": [{"key": "Reading", "position": 1, "taskProfileRefs": [profile_ref]}],
+         "provenance": provenance()},
+        {"kind": "task_profile", "schemaVersion": 1, "examVersion": version,
+         "profileRef": profile_ref, "section": "Reading",
+         "interaction": {"interactionKind": "choice", "variant": "single"},
+         "stimulusRequirements": ["text"], "mediaModalities": ["text"],
+         "policyStatus": "unresolved", "provenance": provenance()},
+    )
+
+
 class SourceBindingTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -85,6 +107,8 @@ class SourceBindingTest(unittest.TestCase):
             "a" * 40, "knowledge/synthetic.md", "knowledge/synthetic.md",
             {"K2-21": RecipeContract("K2", frozenset({"choice"}), "a" * 64)},
             {"A1/K2": ObjectiveContract("K2", frozenset({("K2-21", "choice")}))}),))
+        if any(record["kind"] == "exam_item" for record in records):
+            kwargs.setdefault("canonical_records", synthetic_exam_contracts())
         result = validate_whole_app(records, schemas=self.schemas, **kwargs)
         self.assertFalse(result["publicationEligible"])
         return result

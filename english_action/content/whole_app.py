@@ -13,6 +13,7 @@ from typing import Any
 from jsonschema import Draft202012Validator
 from referencing import Registry, Resource
 
+from .exam_authority import ExamProfileAuthority, index_exam_authorities
 from .foundation_authority import FoundationAuthority, check_foundation, index_foundation_authorities
 
 SCHEMAS = {
@@ -195,6 +196,9 @@ def _diagnostic(status: str, code: str, entity: str, path: str) -> dict:
         "PRODUCT_OBJECTIVE_AUTHORITY_UNVERIFIED": "verified objective source commit and locator",
         "PRODUCT_OBJECTIVE_OPERATION_UNVERIFIED": "verified objective applicability for the selected recipe branch",
         "EXAM_VERSION_UNRESOLVED": "authoritative ExamVersion",
+        "PRODUCT_EXAM_AUTHORITY_UNVERIFIED": "independently verified exact ExamVersion and TaskProfile applicability",
+        "BLUEPRINT_POLICY_UNVERIFIED": "independently verified exact-version Blueprint",
+        "BLUEPRINT_GROUP_RULE_UNRESOLVED": "machine-verifiable scoped composition rule",
         "MEDIA_NOT_GENERATED": "authorized generated asset and output QA",
         "POLICY_UNVERIFIED": "authoritative applicable policy",
     }.get(code, "")
@@ -208,6 +212,7 @@ class _Validation:
                  candidate_records: tuple[dict, ...], batch_id: str | None,
                  trusted_product_refs: set[tuple], trusted_evidence: set[str],
                  trusted_foundation_authorities: tuple[FoundationAuthority, ...],
+                 trusted_exam_authorities: tuple[ExamProfileAuthority, ...],
                  limit: int, require_eligibility: bool) -> None:
         self.records = records
         self.external = external
@@ -226,6 +231,8 @@ class _Validation:
         self.batch_id = batch_id
         self.product_refs = trusted_product_refs
         self.foundation_authorities = index_foundation_authorities(trusted_foundation_authorities)
+        self.exam_authorities = index_exam_authorities(trusted_exam_authorities)
+        self.external_keys = {_key(record) for record in external}
         self.evidence = trusted_evidence
         self.eligibility = require_eligibility
 
@@ -334,8 +341,145 @@ class _Validation:
             if content and kind == "image_source" and content.get("kind") in ("chart_facts", "table", "scene"):
                 if record.get("sourceFacts") != content:
                     self.add("MEDIA_SOURCE_MISMATCH", record, "sourceBinding")
-        elif kind == "exam_form":
-            self.check_form(record)
+
+    def exam_edge(self, owner: dict, target: dict) -> None:
+        """Register an exact non-ID Exam dependency without inventing persisted IDs."""
+        parent, child = _key(owner), _key(target)
+        if parent is not None and child is not None and parent not in self.parents[child]:
+            self.parents[child].add(parent)
+            self.edges += 1
+
+    def exam_version(self, record: dict) -> dict | None:
+        binding = record["examVersion"]
+        version = self.exam_versions.get(_version(binding))
+        if version is None:
+            self.add("EXAM_VERSION_UNRESOLVED", record, "examVersion", blocked=True)
+            return None
+        self.exam_edge(record, version)
+        if _product_key(version["formatRef"]) != _product_key(binding["formatRef"]):
+            self.add("EXAM_FORMAT_BINDING", record, "examVersion/formatRef")
+        return version
+
+    def check_exam_profile(self, profile: dict) -> None:
+        key = _key(profile)
+        if key in self.checked_exam_profiles:
+            return
+        self.checked_exam_profiles.add(key)
+        version = self.exam_version(profile)
+        if version is not None:
+            membership = self.exam_memberships[_version(version)]
+            if membership.get(_product_key(profile["profileRef"])) != profile["section"]:
+                self.add("EXAM_PROFILE_MEMBERSHIP_MISMATCH", profile, "profileRef")
+        binding = profile["examVersion"]
+        authority_key = (_version(binding), _product_key(binding["formatRef"]),
+                         _product_key(profile["profileRef"]))
+        authority = self.exam_authorities.get(authority_key)
+        if authority is None:
+            if authority_key in self.exam_authorities or key not in self.external_keys:
+                self.add("PRODUCT_EXAM_AUTHORITY_UNVERIFIED", profile, "profileRef", blocked=True)
+            return
+        if authority.section != profile["section"]:
+            self.add("EXAM_AUTHORITY_SECTION_MISMATCH", profile, "section")
+        interaction = profile["interaction"]
+        if (interaction["interactionKind"], interaction["variant"]) not in authority.operations:
+            self.add("EXAM_AUTHORITY_RESPONSE_MISMATCH", profile, "interaction")
+        if (authority.grouping_mode is not None
+                and profile.get("grouping", {}).get("mode") != authority.grouping_mode):
+            self.add("EXAM_AUTHORITY_GROUP_MISMATCH", profile, "grouping")
+        if profile.get("assessmentPolicyRef") is not None:
+            if not authority.policies:
+                self.add("EXAM_PROFILE_POLICY_UNRESOLVED", profile, "assessmentPolicyRef", blocked=True)
+            elif _product_key(profile["assessmentPolicyRef"]) not in authority.policies:
+                self.add("EXAM_PROFILE_POLICY_MISMATCH", profile, "assessmentPolicyRef")
+
+    def check_exam_policy(self, owner: dict, policy: dict, profile: dict | None, path: str) -> None:
+        expected = profile.get("assessmentPolicyRef") if profile else None
+        if expected is None:
+            self.add("EXAM_PROFILE_POLICY_UNRESOLVED", owner, path, blocked=True)
+        elif _product_key(policy) != _product_key(expected):
+            self.add("EXAM_PROFILE_POLICY_MISMATCH", owner, path)
+
+    def resolve_exam_profile(self, item: dict, owner: dict) -> dict | None:
+        reference = _product_key(item["taskProfileRef"])
+        format_ref = _product_key(item["formatRef"])
+        matches = self.exam_profiles.get(reference, ())
+        if not matches:
+            versions = self.exam_formats.get((item["examFamily"], format_ref), ())
+            # A declared version inventory can demonstrate an incompatible locator.
+            # If the applicable profile record itself is unavailable, stay unresolved.
+            known = any(reference in self.exam_memberships[_version(v)] for v in versions)
+            self.add("EXAM_PROFILE_REFERENCE_MISMATCH" if versions and not known
+                     else "EXAM_PROFILE_UNRESOLVED", owner, "taskProfileRef",
+                     blocked=not versions or known)
+            return None
+        versions = self.exam_formats.get((item["examFamily"], format_ref), ())
+        known = any(reference in self.exam_memberships[_version(v)] for v in versions)
+        family = [p for p in matches if p["examVersion"]["family"] == item["examFamily"]]
+        if not family:
+            self.add("EXAM_PROFILE_UNRESOLVED" if known else "EXAM_PROFILE_FAMILY_MISMATCH",
+                     owner, "taskProfileRef" if known else "examFamily", blocked=known)
+            return None
+        applicable = [p for p in family
+                      if _product_key(p["examVersion"]["formatRef"]) == format_ref]
+        if not applicable:
+            self.add("EXAM_PROFILE_UNRESOLVED" if known else "EXAM_PROFILE_FORMAT_MISMATCH",
+                     owner, "taskProfileRef" if known else "formatRef", blocked=known)
+            return None
+        if len(applicable) != 1:
+            self.add("EXAM_PROFILE_AMBIGUOUS", owner, "taskProfileRef", blocked=True)
+            return None
+        profile = applicable[0]
+        self.exam_edge(owner, profile)
+        self.check_exam_profile(profile)
+        if item.get("section") is not None and item["section"] != profile["section"]:
+            self.add("EXAM_PROFILE_SECTION_MISMATCH", owner, "section")
+        declared = profile["interaction"]
+        actual = item["response"]
+        if (any(actual.get(k) != declared[k] for k in ("interactionKind", "variant"))
+                or any(actual.get("constraints", {}).get(k) != value
+                       for k, value in declared.get("constraints", {}).items())):
+            self.add("EXAM_PROFILE_RESPONSE_MISMATCH", owner, "response")
+        grouping = profile.get("grouping", {})
+        group = item.get("group")
+        if grouping.get("mode") in ("shared_stimulus", "ordered_group") and group is None:
+            self.add("EXAM_PROFILE_GROUP_MISMATCH", owner, "group")
+        if grouping.get("mode") == "shared_stimulus" and not any(
+                source.get("binding") == "shared" for source in item.get("sources", ())):
+            self.add("EXAM_PROFILE_GROUP_MISMATCH", owner, "sources")
+        if group is not None and (group["position"] > grouping.get("maximumItems", group["position"])
+                or grouping.get("mode") == "individual" and group["position"] != 1):
+            self.add("EXAM_PROFILE_GROUP_MISMATCH", owner, "group/position")
+        policy = item.get("assessmentPolicyRef")
+        if policy is not None:
+            self.check_exam_policy(owner, policy, profile, "assessmentPolicyRef")
+        return profile
+
+    def check_blueprint(self, blueprint: dict) -> None:
+        version = self.exam_version(blueprint)
+        if version is None:
+            return
+        if (blueprint["completeness"] == "evidence_backed"
+                and _key(blueprint) not in self.external_keys):
+            self.add("BLUEPRINT_POLICY_UNVERIFIED", blueprint, "ruleRefs", blocked=True)
+        membership = self.exam_memberships[_version(version)]
+        for n, section in enumerate(blueprint.get("sections", ())):
+            for ref in section.get("taskProfileRefs", ()):
+                key = _product_key(ref)
+                if membership.get(key) != section["section"]:
+                    self.add("BLUEPRINT_PROFILE_MISMATCH", blueprint, f"sections/{n}")
+                profile = self.index.get(("task_profile", *_version(version), key))
+                if profile is not None:
+                    self.exam_edge(blueprint, profile)
+                    self.check_exam_profile(profile)
+            count = section.get("count")
+            if count and count["minimum"] > count["maximum"]:
+                self.add("BLUEPRINT_COUNT_INVALID", blueprint, f"sections/{n}/count")
+        version_order = [s["key"] for s in sorted(version.get("sections", ()),
+                                                 key=lambda s: s["position"])]
+        actual_order = [s["section"] for s in sorted(blueprint.get("sections", ()),
+                                                    key=lambda s: s["position"])]
+        if actual_order != [name for name in version_order if name in actual_order]:
+            self.add("BLUEPRINT_SECTION_ORDER_MISMATCH", blueprint, "sections")
 
     def check_form(self, record: dict) -> None:
         ref = record["blueprintRef"]
@@ -345,51 +489,210 @@ class _Validation:
                 self.add("BLUEPRINT_REVISION", record, "blueprintRef")
             else:
                 self.add("BLUEPRINT_MISSING", record, "blueprintRef")
-            return
-        if _version(blueprint.get("examVersion", {})) != _version(record["examVersion"]):
-            self.add("EXAM_VERSION_MISMATCH", record, "examVersion")
-        for index, section in enumerate(record.get("sections", ())):
-            for group in section.get("groups", ()):
-                for placement in group.get("items", ()):
-                    item = self.link(record, placement["itemRef"],
-                                     f"sections/{index}/groups/items/itemRef")
+        else:
+            self.exam_edge(record, blueprint)
+            if _key(blueprint) in self.external_keys:
+                self.check_blueprint(blueprint)
+            if (blueprint["completeness"] == "evidence_backed"
+                    and _key(blueprint) not in self.external_keys):
+                self.add("BLUEPRINT_POLICY_UNVERIFIED", record, "blueprintRef", blocked=True)
+            if (_version(blueprint["examVersion"]) != _version(record["examVersion"])
+                    or _product_key(blueprint["examVersion"]["formatRef"]) !=
+                    _product_key(record["examVersion"]["formatRef"])):
+                self.add("EXAM_VERSION_MISMATCH", record, "examVersion")
+
+        b_sections = {s["section"]: s for s in blueprint.get("sections", ())} if blueprint else {}
+        seen_items = set()
+        applicable_policies = set()
+        unresolved_policies = False
+        for si, section in enumerate(record.get("sections", ())):
+            section_path = f"sections/{si}"
+            name = section["section"]
+            if blueprint is not None and name not in b_sections:
+                self.add("FORM_SECTION_MISMATCH", record, section_path)
+            group_keys = set()
+            for gi, group in enumerate(section.get("groups", ())):
+                path = f"{section_path}/groups/{gi}"
+                group_key = group["groupKey"]
+                if group_key in group_keys:
+                    self.add("FORM_DUPLICATE_GROUP", record, path)
+                group_keys.add(group_key)
+                group_refs = group.get("sharedStimulusRefs", ())
+                shared = {(r["id"], r["revision"]) for r in group_refs}
+                if len(shared) != len(group_refs):
+                    self.add("FORM_SHARED_STIMULUS_MISMATCH", record, path)
+                for reference in group_refs:
+                    self.link(record, reference, f"{path}/sharedStimulusRefs")
+                checked_profiles = set()
+                for pi, placement in enumerate(group.get("items", ()), 1):
+                    item_path = f"{path}/items/{pi - 1}"
+                    item_ref = placement["itemRef"]
+                    if item_ref["id"] in seen_items:
+                        self.add("FORM_DUPLICATE_ITEM", record, item_path)
+                    seen_items.add(item_ref["id"])
+                    item = self.link(record, item_ref, f"{item_path}/itemRef")
                     answer = self.link(record, {"scope": "canonical", "targetKind": "answer_spec",
                                                 **placement["answerSpecRef"]},
-                                       f"sections/{index}/groups/items/answerSpecRef")
-                    if item and item.get("answerSpecRef") != placement["answerSpecRef"]:
-                        self.add("FORM_ANSWER_BINDING", record, f"sections/{index}")
-                    if item and item.get("examFamily") != record["examVersion"]["family"]:
-                        self.add("FORM_ITEM_FAMILY", record, f"sections/{index}")
-                    if item and answer and answer.get("itemRef") != placement["itemRef"]:
-                        self.add("FORM_ANSWER_BINDING", record, f"sections/{index}")
-                    for ref in placement.get("sharedStimulusRefs", ()):
-                        self.link(record, ref, f"sections/{index}/sharedStimulusRefs")
-                for ref in group.get("sharedStimulusRefs", ()):
-                    self.link(record, ref, f"sections/{index}/groups/sharedStimulusRefs")
+                                       f"{item_path}/answerSpecRef")
+                    placement_refs = placement.get("sharedStimulusRefs", ())
+                    placed = {(r["id"], r["revision"]) for r in placement_refs}
+                    for reference in placement_refs:
+                        self.link(record, reference, f"{item_path}/sharedStimulusRefs")
+                    if item is None:
+                        continue
+                    if item.get("answerSpecRef") != placement["answerSpecRef"]:
+                        self.add("FORM_ANSWER_BINDING", record, item_path)
+                    if item.get("examFamily") != record["examVersion"]["family"]:
+                        self.add("FORM_ITEM_FAMILY", record, item_path)
+                    if _product_key(item.get("formatRef", {})) != _product_key(record["examVersion"]["formatRef"]):
+                        self.add("FORM_ITEM_FORMAT", record, item_path)
+                    if answer and answer.get("itemRef") != item_ref:
+                        self.add("FORM_ANSWER_BINDING", record, item_path)
+                    profile = self.resolved_exam_items.get(_key(item))
+                    if _key(item) not in self.resolved_exam_items:
+                        # External canonical Items may be placed in a new Form.
+                        profile = self.resolve_exam_profile(item, record)
+                    item_section = item.get("section")
+                    if item_section is not None and item_section != name:
+                        self.add("FORM_ITEM_SECTION_MISMATCH", record, item_path)
+                    if profile is not None:
+                        if _version(profile["examVersion"]) != _version(record["examVersion"]):
+                            self.add("FORM_ITEM_VERSION_MISMATCH", record, item_path)
+                        if profile["section"] != name:
+                            self.add("FORM_ITEM_SECTION_MISMATCH", record, item_path)
+                        if (name in b_sections and _product_key(profile["profileRef"]) not in
+                                {_product_key(r) for r in b_sections[name].get("taskProfileRefs", ())}):
+                            self.add("FORM_PROFILE_MISMATCH", record, item_path)
+                    if profile and profile.get("assessmentPolicyRef"):
+                        applicable_policies.add(_product_key(profile["assessmentPolicyRef"]))
+                    else:
+                        unresolved_policies = True
+                    grouping = profile.get("grouping", {}) if profile else {}
+                    group_binding = item.get("group")
+                    if group_binding is not None:
+                        if group_binding["key"] != group_key:
+                            self.add("FORM_GROUP_KEY_MISMATCH", record, item_path)
+                        if group_binding["position"] != pi:
+                            self.add("FORM_ITEM_POSITION_MISMATCH", record, item_path)
+                    elif len(group["items"]) > 1 or grouping.get("mode") in ("shared_stimulus", "ordered_group"):
+                        self.add("FORM_GROUP_KEY_MISMATCH", record, item_path)
+                    actual = {(source["ref"]["id"], source["ref"]["revision"])
+                              for source in item.get("sources", ()) if source["binding"] == "shared"}
+                    if (not shared <= placed or not placed <= actual
+                            or len(placed) != len(placement_refs)
+                            or grouping.get("mode") == "shared_stimulus" and not shared):
+                        self.add("FORM_SHARED_STIMULUS_MISMATCH", record, item_path)
+                    if profile is not None and _key(profile) not in checked_profiles:
+                        checked_profiles.add(_key(profile))
+                        count = len(group["items"])
+                        if (count < grouping.get("minimumItems", 1)
+                                or count > grouping.get("maximumItems", count)
+                                or grouping.get("mode") == "individual" and count != 1):
+                            self.add("FORM_GROUP_COUNT_MISMATCH", record, path)
+                    for policy in placement.get("assessmentPolicyRefs", ()):
+                        self.check_exam_policy(record, policy, profile, item_path)
+        for policy in record.get("scoringPolicyRefs", ()):
+            if _product_key(policy) not in applicable_policies:
+                self.add("EXAM_PROFILE_POLICY_UNRESOLVED" if unresolved_policies
+                         else "EXAM_PROFILE_POLICY_MISMATCH", record, "scoringPolicyRefs",
+                         blocked=unresolved_policies)
         for n, dependency in enumerate(record.get("mediaDependencies", ())):
             self.link(record, dependency["sourceRef"], f"mediaDependencies/{n}/sourceRef")
-        if blueprint["completeness"] == "evidence_backed":
-            b_sections = {s["section"]: s for s in blueprint.get("sections", ())}
-            section_names = {s["section"] for s in record.get("sections", ())}
-            if section_names != set(b_sections):
+        if blueprint is not None:
+            declared_order = [s["section"] for s in sorted(
+                blueprint.get("sections", ()), key=lambda s: s["position"])]
+            actual_order = [s["section"] for s in sorted(
+                record.get("sections", ()), key=lambda s: s["position"])]
+            if actual_order != [name for name in declared_order if name in actual_order]:
+                self.add("FORM_SECTION_ORDER_MISMATCH", record, "sections")
+            if (blueprint["completeness"] == "evidence_backed"
+                    and set(actual_order) != set(declared_order)):
                 self.add("FORM_SECTION_MISMATCH", record, "sections")
             for section in record.get("sections", ()):
+                declared = b_sections.get(section["section"], {})
                 count = sum(len(g["items"]) for g in section["groups"])
-                requirement = b_sections.get(section["section"], {}).get("count")
+                requirement = declared.get("count")
                 if requirement and not requirement["minimum"] <= count <= requirement["maximum"]:
                     self.add("FORM_COUNT_MISMATCH", record, "sections")
+                if "timeSeconds" in declared:
+                    if "timeSeconds" not in section:
+                        self.add("FORM_TIMING_UNRESOLVED", record, "sections", blocked=True)
+                    elif section["timeSeconds"] != declared["timeSeconds"]:
+                        self.add("FORM_TIMING_MISMATCH", record, "sections")
+                if declared.get("groupRules"):
+                    # The requirement text has no machine-readable scope. Do
+                    # not turn its prose into a universal provider constraint.
+                    self.add("BLUEPRINT_GROUP_RULE_UNRESOLVED", record, "sections", blocked=True)
 
     def check_versions(self) -> None:
-        versions = {_version(r): r for r in self.index.values() if r.get("kind") == "exam_version"}
+        self.exam_versions = {}
+        self.exam_formats = defaultdict(list)
+        self.exam_profiles = defaultdict(list)
+        self.exam_memberships = {}
+        self.resolved_exam_items = {}
+        self.checked_exam_profiles = set()
+        for record in self.index.values():
+            if record.get("kind") == "exam_version":
+                version = _version(record)
+                self.exam_versions[version] = record
+                self.exam_formats[(record["family"], _product_key(record["formatRef"]))].append(record)
+                membership = self.exam_memberships[version] = {}
+                for section in record.get("sections", ()):
+                    for ref in section.get("taskProfileRefs", ()):
+                        key = _product_key(ref)
+                        if key in membership:
+                            self.add("EXAM_PROFILE_MEMBERSHIP_CONFLICT", record, "sections")
+                        membership[key] = section["key"]
+            elif record.get("kind") == "task_profile":
+                self.exam_profiles[_product_key(record["profileRef"])].append(record)
         for record in self.records:
-            if record["kind"] not in ("task_profile", "blueprint", "exam_form"):
-                continue
-            version = _version(record["examVersion"])
-            if version not in versions:
-                self.add("EXAM_VERSION_UNRESOLVED", record, "examVersion", blocked=True)
-            elif _product_key(versions[version]["formatRef"]) != _product_key(record["examVersion"]["formatRef"]):
-                # Format refs from a profile must be independently authorized even on same version.
-                self.add("EXAM_FORMAT_BINDING", record, "examVersion/formatRef")
+            kind = record["kind"]
+            if kind == "task_profile":
+                self.check_exam_profile(record)
+            elif kind == "blueprint":
+                self.check_blueprint(record)
+            elif kind == "exam_form":
+                self.exam_version(record)
+            elif kind == "exam_item":
+                self.resolved_exam_items[_key(record)] = self.resolve_exam_profile(record, record)
+        for record in self.records:
+            kind = record["kind"]
+            if kind == "exam_version":
+                version = _version(record)
+                overlays = [overlay["offering"] for overlay in record.get("deliveryOverlays", ())]
+                offerings = record.get("offerings", ())
+                if (len(offerings) != len(set(offerings)) or len(overlays) != len(set(overlays))
+                        or not set(overlays) <= set(offerings)):
+                    self.add("EXAM_OFFERING_MISMATCH", record, "deliveryOverlays")
+                if ("effectiveFrom" in record or any(overlay["eligibilityStatus"] == "evidenced"
+                        for overlay in record.get("deliveryOverlays", ()))):
+                    self.add("EXAM_VERSION_EVIDENCE_UNVERIFIED", record, "formatRef", blocked=True)
+                for reference, section in self.exam_memberships[version].items():
+                    authority_key = (version, _product_key(record["formatRef"]), reference)
+                    authority = self.exam_authorities.get(authority_key)
+                    canonical_key = ("task_profile", *version, reference)
+                    if authority is None:
+                        if authority_key in self.exam_authorities or canonical_key not in self.external_keys:
+                            self.add("PRODUCT_EXAM_AUTHORITY_UNVERIFIED", record, "sections", blocked=True)
+                        else:
+                            self.check_exam_profile(self.index[canonical_key])
+                    elif authority.section != section:
+                        self.add("EXAM_AUTHORITY_SECTION_MISMATCH", record, "sections")
+            elif kind == "exam_form":
+                self.check_form(record)
+            elif kind in ("answer_spec", "assessment_metadata"):
+                policy_field = "assessmentPolicyRef" if kind == "answer_spec" else "scoringPolicyRef"
+                policy = record.get(policy_field)
+                item_ref = record.get("itemRef", {})
+                if policy is None or item_ref.get("targetKind") != "exam_item":
+                    continue
+                item = self.index.get(("exam_item", item_ref["id"], item_ref["revision"]))
+                if item is None:
+                    continue
+                profile = self.resolved_exam_items.get(_key(item))
+                if _key(item) not in self.resolved_exam_items:
+                    profile = self.resolve_exam_profile(item, record)
+                self.check_exam_policy(record, policy, profile, policy_field)
 
     def check_cycles(self) -> None:
         # Only explicit core dependencies/sources; answerSpec↔item bindings are not cycles.
@@ -451,13 +754,14 @@ def validate_whole_app(records: list[dict], *, schemas: WholeAppSchemas,
                        batch_id: str | None = None,
                        trusted_product_refs: frozenset[tuple] = frozenset(),
                        trusted_foundation_authorities: tuple[FoundationAuthority, ...] = (),
+                       trusted_exam_authorities: tuple[ExamProfileAuthority, ...] = (),
                        trusted_evidence: frozenset[str] = frozenset(),
                        require_eligibility: bool = False, limit: int = 256) -> dict:
     """Validate a bounded batch; PASS means deterministic checks only, never publication.
 
     canonical_records must be caller-verified exact revisions. Trusted evidence
     inputs must originate from an independent verifier; declarations are not proof.
-    Foundation authority descriptors must be prepared from independently verified
+    Foundation and Exam authority descriptors must be prepared from independently verified
     exact product revisions by the trusted caller, never from candidate records.
     Missing or contradictory descriptors block semantic validation.
     """
@@ -477,6 +781,17 @@ def validate_whole_app(records: list[dict], *, schemas: WholeAppSchemas,
         return {"status": "FAIL", "diagnostics": [
             _diagnostic("FAIL", "CANONICAL_INVALID", "", "canonical_records")],
             "affected": [], "publicationEligible": False, "truncated": False}
+    for record in canonical_records:
+        if record.get("kind") in ("exam_version", "task_profile", "blueprint", "exam_item"):
+            try:
+                errors = schemas.errors(record)
+            except Exception:
+                errors = [None]
+            if errors:
+                return {"status": "BLOCKED", "diagnostics": [
+                    _diagnostic("BLOCKED", "PRODUCT_EXAM_AUTHORITY_UNVERIFIED",
+                                _label(record), "canonical_records")],
+                    "affected": [], "publicationEligible": False, "truncated": False}
     diagnostics = []
     for index, record in enumerate(records):
         if not isinstance(record, dict) or record.get("kind") not in KINDS:
@@ -501,6 +816,7 @@ def validate_whole_app(records: list[dict], *, schemas: WholeAppSchemas,
                         candidate_records=tuple(candidate_records), batch_id=batch_id,
                         trusted_product_refs=set(trusted_product_refs),
                         trusted_foundation_authorities=trusted_foundation_authorities,
+                        trusted_exam_authorities=trusted_exam_authorities,
                         trusted_evidence=set(trusted_evidence),
                         limit=limit, require_eligibility=require_eligibility)
     state.make_index()
@@ -508,10 +824,11 @@ def validate_whole_app(records: list[dict], *, schemas: WholeAppSchemas,
         state.visit_record(record)
         from .whole_app_semantics import validate_semantics
         validate_semantics(record, state)
+    if state.edges <= _MAX_EDGES:
+        state.check_versions()
     if state.edges > _MAX_EDGES:
         state.add("INPUT_LIMIT", {}, "dependencies")
     else:
-        state.check_versions()
         state.check_cycles()
     state.propagate()
     state.check_authority()
