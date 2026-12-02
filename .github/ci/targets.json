@@ -29,7 +29,9 @@
       "e04_from": "0815d1facba79a2616b2f61132c080aa00b94220",
       "e04_pin": "5c6c71d032cb6316a8416aa09abd3d665bbd5a90",
       "e05_from": "d216381623cb13f52ea3ee47494776f0eae57a73",
-      "e05_pin": "17d9e9b462c8a7c8f55b44f00959f204b610412a"
+      "e05_pin": "17d9e9b462c8a7c8f55b44f00959f204b610412a",
+      "int02_from": "3bb46010f0e5ca1c214b9b9f7f0f3b4c1ae03166",
+      "int02_pin": "105e6c8729f85e07b43478a679d5405212024c70"
     }
   }
 }
