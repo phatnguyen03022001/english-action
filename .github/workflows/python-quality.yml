@@ -73,6 +73,7 @@ jobs:
       - name: Validate migrated shell and all workflow syntax
         run: |
           bash -n .github/ci/spawn-gate.sh
+          shellcheck .github/ci/spawn-gate.sh
           # v1.7.12 predates the GA runner label and native concurrency queue.
           # Keep all other diagnostics; the central contract test checks queue semantics.
           go run github.com/rhysd/actionlint/cmd/actionlint@v1.7.12 -color \
