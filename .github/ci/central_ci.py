@@ -293,12 +293,13 @@ def checkout(repo, sha, path, token=None):
 
 
 def verify(repo, sha, target, suite, token):
+    f01_active = target.get("f01_active", True)
     with tempfile.TemporaryDirectory(prefix="central-ci-", dir=os.environ["RUNNER_TEMP"]) as tmp:
         root = Path(tmp)
         source, engine = root / "source", root / "engine"
         checkout(repo, sha, source, token)
         checkout("english-action", target["pin"], engine)
-        if suite == "content-quality":
+        if suite == "content-quality" and f01_active:
             schema_root = source / "schemas"
             regression = engine / "tests" / "english-content" / "test_source_bindings.py"
             if not schema_root.is_dir() or schema_root.is_symlink():
@@ -324,14 +325,16 @@ def verify(repo, sha, target, suite, token):
                 spec_command.append("--product-locks")
             commands = [spec_command]
         elif suite == "content-quality":
-            regression_command = [str(python), "-m", "unittest", "discover",
-                                  "-s", str(regression.parent), "-p", regression.name, "-v"]
             commands = [
                 [str(python), "-m", "english_action.content.cli", "schemas-check", "--schemas", "schemas"],
                 [str(python), "-m", "unittest", "discover", "-s", str(engine / "tests"), "-p", "test_*.py", "-v"],
-                regression_command,
-                [str(python), "-m", "unittest", "discover", "-s", "tests/integration", "-p", "test_*.py", "-v"],
             ]
+            if f01_active:
+                regression_command = [str(python), "-m", "unittest", "discover",
+                                      "-s", str(regression.parent), "-p", regression.name, "-v"]
+                commands.append(regression_command)
+            commands.append([str(python), "-m", "unittest", "discover",
+                             "-s", "tests/integration", "-p", "test_*.py", "-v"])
         elif suite == "spawn-draft":
             commands = [
                 [str(python), "-m", "unittest", "discover", "-s", str(engine / "tests"), "-p", "test_spawn.py", "-v"],
@@ -376,13 +379,22 @@ def run(api, repo, target, work, *, head_sha=None, history=None):
     history = api.history(repo, target) if history is None else history
     head_sha = history[-1] if head_sha is None else head_sha
     locked = lock_revisions(api, repo, target, history=history)
+    f01_from = target.get("f01_from")
+    if f01_from is None:
+        f01_revisions = frozenset(history)
+    else:
+        valid_sha(f01_from)
+        if f01_from not in history:
+            raise Blocked("F01 adoption SHA absent from verified main history")
+        f01_revisions = frozenset(history[history.index(f01_from):])
     for sha, suites in work:
         blocked = False
         for suite in suites:
             try:
                 # This also proves statuses:write before executing private code.
                 api.status(repo, sha, suite, "RUNNING", target["pin"])
-                configured = {**target, "product_lock_active": sha in locked}
+                configured = {**target, "product_lock_active": sha in locked,
+                              "f01_active": sha in f01_revisions}
                 outcome = verify(repo, sha, configured, suite, api.token)
             except Blocked as error:
                 print(f"BLOCKED: {repo} {sha} {suite}; {error}", flush=True)

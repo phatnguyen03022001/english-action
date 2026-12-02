@@ -97,6 +97,27 @@ class RecoveryTests(unittest.TestCase):
         with self.assertRaisesRegex(ci.Blocked, "adoption SHA absent"):
             ci.lock_revisions(self.api, "english", self.target)
 
+    def test_f01_history_gate_only_enforces_after_actual_schema_adoption(self):
+        self.target["suites"] = ["content-quality"]
+        self.target["f01_from"] = "c" * 40
+        observed = []
+        with patch.object(ci, "verify", side_effect=lambda repo, sha, target, suite, token:
+                          observed.append((sha, target["f01_active"])) or "PASS"), \
+             patch.object(ci, "record"):
+            self.assertFalse(ci.run(self.api, "english-content", self.target,
+                                    [(sha, ["content-quality"]) for sha in self.api.hist]))
+        self.assertEqual(observed, [(sha, index >= 2)
+                                    for index, sha in enumerate(self.api.hist)])
+
+    def test_f01_history_gate_blocks_unreachable_adoption_sha(self):
+        self.target["f01_from"] = "f" * 40
+        with patch.object(ci, "verify", return_value="PASS") as verify, \
+                patch.object(ci, "record"):
+            with self.assertRaisesRegex(ci.Blocked, "F01 adoption SHA absent"):
+                ci.run(self.api, "english-content", self.target,
+                       [(self.api.hist[0], ["content-quality"])])
+            verify.assert_not_called()
+
     def test_manual_reruns_full_sha_even_when_it_passed(self):
         sha = self.api.hist[0]
         self.api.status_map[sha] = [status("one"), status("two")]
@@ -490,6 +511,34 @@ class IsolationTests(unittest.TestCase):
             outcome = ci.verify("english-content", "a" * 40,
                                 {"pin": "b" * 40}, "content-quality", "not-in-child")
         self.assertEqual(outcome, "FAIL")
+
+    def test_pre_f01_history_keeps_existing_checks_without_requiring_regression(self):
+        def legacy_checkout(repo, sha, path, token=None):
+            path.mkdir()
+            if repo == "english-content":
+                (path / "schemas").mkdir()
+        with tempfile.TemporaryDirectory() as tmp, \
+                patch.dict(os.environ, {"RUNNER_TEMP": tmp, "GITHUB_SHA": "c" * 40}), \
+                patch.object(ci, "checkout", side_effect=legacy_checkout), \
+                patch.object(ci, "command") as execute, \
+                contextlib.redirect_stdout(io.StringIO()) as output:
+            def run_command(args, cwd, **kwargs):
+                if kwargs.get("test_counts") is not None:
+                    kwargs["test_counts"].append({"tests": 7, "skipped": 0,
+                                                   "failures": 0, "errors": 0})
+                return True
+            execute.side_effect = run_command
+            self.assertEqual(ci.verify("english-content", "a" * 40,
+                                       {"pin": "b" * 40, "f01_active": False},
+                                       "content-quality", "secret"), "PASS")
+            self.assertEqual(execute.call_count, 5)
+            self.assertTrue(all(call.kwargs.get("expected_tests") is None
+                                for call in execute.call_args_list))
+            self.assertFalse(any("ENGLISH_CONTENT_SCHEMA_ROOT" in call.kwargs["env"]
+                                 for call in execute.call_args_list[2:]))
+        evidence = json.loads(output.getvalue())
+        self.assertEqual(evidence["check_outcomes"], ["PASS"] * 3)
+        self.assertEqual([count["tests"] for count in evidence["test_counts"]], [7, 7])
 
     def test_f01_invocation_uses_pinned_engine_and_scoped_real_schema_root(self):
         with tempfile.TemporaryDirectory() as tmp, \
