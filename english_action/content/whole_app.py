@@ -13,6 +13,8 @@ from typing import Any
 from jsonschema import Draft202012Validator
 from referencing import Registry, Resource
 
+from .foundation_authority import FoundationAuthority, check_foundation, index_foundation_authorities
+
 SCHEMAS = {
     "core": ("core", "core-v1.schema.json", "urn:english-content:core:v1"),
     "assessment": ("assessment", "assessment-v1.schema.json", "urn:english-content:assessment:v1"),
@@ -188,6 +190,10 @@ def _diagnostic(status: str, code: str, entity: str, path: str) -> dict:
         "REFERENCE_REVISION": "exact canonical revision",
         "EVIDENCE_UNVERIFIED": "independently verified content and rights evidence",
         "PRODUCT_AUTHORITY_UNVERIFIED": "verified product source commit and locator",
+        "PRODUCT_RECIPE_AUTHORITY_UNVERIFIED": "verified recipe catalog at the objective source commit",
+        "PRODUCT_RECIPE_AUTHORITY_CONFLICT": "consistent version-bound recipe contracts",
+        "PRODUCT_OBJECTIVE_AUTHORITY_UNVERIFIED": "verified objective source commit and locator",
+        "PRODUCT_OBJECTIVE_OPERATION_UNVERIFIED": "verified objective applicability for the selected recipe branch",
         "EXAM_VERSION_UNRESOLVED": "authoritative ExamVersion",
         "MEDIA_NOT_GENERATED": "authorized generated asset and output QA",
         "POLICY_UNVERIFIED": "authoritative applicable policy",
@@ -201,6 +207,7 @@ class _Validation:
     def __init__(self, records: list[dict], external: list[dict], *,
                  candidate_records: tuple[dict, ...], batch_id: str | None,
                  trusted_product_refs: set[tuple], trusted_evidence: set[str],
+                 trusted_foundation_authorities: tuple[FoundationAuthority, ...],
                  limit: int, require_eligibility: bool) -> None:
         self.records = records
         self.external = external
@@ -218,6 +225,7 @@ class _Validation:
                            if isinstance(c, dict) and isinstance(c.get("candidateId"), str)}
         self.batch_id = batch_id
         self.product_refs = trusted_product_refs
+        self.foundation_authorities = index_foundation_authorities(trusted_foundation_authorities)
         self.evidence = trusted_evidence
         self.eligibility = require_eligibility
 
@@ -290,10 +298,8 @@ class _Validation:
             for n, source in enumerate(record.get("sources", ())):
                 if source["binding"] == "shared":
                     self.link(record, source["ref"], f"sources/{n}/ref", cycle_edge=True)
-            for n, objective in enumerate(record.get("objectiveRefs", ())):
-                if objective["competency"] != record.get("primaryCompetency", objective["competency"]):
-                    # Objectives may legitimately map several competencies; no invented equality restriction.
-                    pass
+            if kind == "foundation_item":
+                check_foundation(record, self)
         elif kind == "answer_spec":
             item = self.link(record, record["itemRef"], "itemRef", record_edge=False)
             if item is not None:
@@ -444,12 +450,16 @@ def validate_whole_app(records: list[dict], *, schemas: WholeAppSchemas,
                        candidate_records: tuple[dict, ...] = (),
                        batch_id: str | None = None,
                        trusted_product_refs: frozenset[tuple] = frozenset(),
+                       trusted_foundation_authorities: tuple[FoundationAuthority, ...] = (),
                        trusted_evidence: frozenset[str] = frozenset(),
                        require_eligibility: bool = False, limit: int = 256) -> dict:
     """Validate a bounded batch; PASS means deterministic checks only, never publication.
 
     canonical_records must be caller-verified exact revisions. Trusted evidence
     inputs must originate from an independent verifier; declarations are not proof.
+    Foundation authority descriptors must be prepared from independently verified
+    exact product revisions by the trusted caller, never from candidate records.
+    Missing or contradictory descriptors block semantic validation.
     """
     if type(limit) is not int or limit < 1 or limit > 4096:
         return {"status": "FAIL", "diagnostics": [
@@ -490,6 +500,7 @@ def validate_whole_app(records: list[dict], *, schemas: WholeAppSchemas,
     state = _Validation(records, list(canonical_records),
                         candidate_records=tuple(candidate_records), batch_id=batch_id,
                         trusted_product_refs=set(trusted_product_refs),
+                        trusted_foundation_authorities=trusted_foundation_authorities,
                         trusted_evidence=set(trusted_evidence),
                         limit=limit, require_eligibility=require_eligibility)
     state.make_index()

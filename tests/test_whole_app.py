@@ -8,6 +8,7 @@ import tempfile
 import unittest
 
 from english_action.content.whole_app import WholeAppSchemas, validate_whole_app
+from english_action.content.foundation_authority import FoundationAuthority, ObjectiveContract, RecipeContract
 
 IDS = {"core": "urn:english-content:core:v1",
        "assessment": "urn:english-content:assessment:v1",
@@ -19,12 +20,36 @@ def ref(kind, id, rev=1):
     return {"scope": "canonical", "targetKind": kind, "id": id, "revision": rev}
 
 
+PRODUCT_PATH = "knowledge/synthetic.md"
+REVISION = "a" * 40
+OTHER_REVISION = "b" * 40
+
+
+def objective_ref(locator="A1/K2", competency="K2", revision=REVISION):
+    return {"competency": competency, "productRef": {
+        "owner": "english", "sourcePath": PRODUCT_PATH,
+        "sourceCommit": revision, "locator": locator}}
+
+
+def synthetic_authority(revision=REVISION, branches=frozenset({"choice"}), digest="a" * 64):
+    # Synthetic verifier input, not a claim about the actual product catalog.
+    return FoundationAuthority(revision, PRODUCT_PATH, PRODUCT_PATH,
+        {"K2-21": RecipeContract("K2", branches, digest),
+         "K3-27": RecipeContract("K3", frozenset({"speech_response"}), "b" * 64)},
+        {"A1/K2": ObjectiveContract("K2", frozenset(("K2-21", b) for b in branches)),
+         "A1/N1": ObjectiveContract("N1", frozenset(("K2-21", b) for b in branches)),
+         "A1/K3": ObjectiveContract("K3", frozenset({("K3-27", "speech_response")})),
+         "A1/K1": ObjectiveContract("K1", incompatible=frozenset(("K2-21", b) for b in branches))})
+
+
 def item():
     return {"kind": "foundation_item", "schemaVersion": 1, "id": "itm_test",
             "revision": 1, "lifecycle": {"state": "current"},
             "response": {"interactionKind": "choice", "variant": "single"},
             "sources": [{"binding": "shared", "ref": ref("stimulus", "st_test")}],
-            "dependencies": [], "answerSpecRef": {"id": "ast_test", "revision": 1}}
+            "dependencies": [], "answerSpecRef": {"id": "ast_test", "revision": 1},
+            "recipeCode": "K2-21", "primaryCompetency": "K2",
+            "objectiveRefs": [objective_ref()]}
 
 
 def stimulus(state="current", revision=1):
@@ -63,11 +88,94 @@ class WholeAppTest(unittest.TestCase):
         self.schemas = WholeAppSchemas(self.root)
 
     def check(self, records, **kwargs):
+        kwargs.setdefault("trusted_foundation_authorities", (synthetic_authority(),))
         return validate_whole_app(records, schemas=self.schemas, **kwargs)
 
     def test_complete_exact_revision_graph_passes_contract_validation(self):
         outcome = self.check([stimulus(), item(), answer()])
         self.assertEqual((outcome["status"], outcome["diagnostics"]), ("PASS", []))
+
+    def test_foundation_recipe_requires_authoritative_semantics(self):
+        candidate = item()
+        candidate.update(recipeCode="K3-27", primaryCompetency="K3",
+                         objectiveRefs=[{"competency": "K3", "productRef": {
+                             "owner": "english", "sourcePath": "knowledge/synthetic.md",
+                             "sourceCommit": "a" * 40, "locator": "A1/K3"}}])
+        result = self.check([stimulus(), candidate, answer()],
+                            trusted_foundation_authorities=())
+        self.assertEqual(result["status"], "BLOCKED")
+        self.assertFalse(result["publicationEligible"])
+
+    def test_foundation_rejects_incompatible_recipe_branch_primary_and_objective(self):
+        for changes, expected in (
+            ({"recipeCode": "K3-27", "primaryCompetency": "K3",
+              "objectiveRefs": [objective_ref("A1/K3", "K3")]},
+             "PRODUCT_RECIPE_RESPONSE_MISMATCH"),
+            ({"recipeCode": "K2-99"}, "PRODUCT_RECIPE_UNKNOWN"),
+            ({"primaryCompetency": "N1"}, "PRODUCT_RECIPE_COMPETENCY_MISMATCH"),
+            ({"objectiveRefs": [objective_ref("A1/K1", "K1")]},
+             "PRODUCT_OBJECTIVE_OPERATION_MISMATCH"),
+            ({"objectiveRefs": [objective_ref("A1/K2", "K1")]},
+             "PRODUCT_OBJECTIVE_COMPETENCY_MISMATCH"),
+        ):
+            with self.subTest(expected=expected):
+                candidate = item()
+                candidate.update(changes)
+                result = self.check([stimulus(), candidate, answer()])
+                self.assertEqual(result["status"], "FAIL")
+                self.assertIn(expected, codes(result))
+                self.assertFalse(result["publicationEligible"])
+
+    def test_foundation_blocks_unverified_wrong_or_conflicting_authority(self):
+        for authorities in ((), ({"source_commit": REVISION},),
+                            (synthetic_authority(OTHER_REVISION),),
+                            (synthetic_authority(), synthetic_authority(
+                                branches=frozenset({"short_text"})))):
+            with self.subTest(authorities=authorities):
+                result = self.check([stimulus(), item(), answer()],
+                                    trusted_foundation_authorities=authorities)
+                self.assertEqual(result["status"], "BLOCKED")
+                self.assertFalse(result["publicationEligible"])
+
+    def test_foundation_multi_competency_and_mixed_revisions_require_each_mapping(self):
+        candidate = item()
+        candidate["objectiveRefs"].append(objective_ref("A1/N1", "N1", OTHER_REVISION))
+        records = [stimulus(), candidate, answer()]
+        self.assertEqual(self.check(records)["status"], "BLOCKED")
+        both = (synthetic_authority(), synthetic_authority(OTHER_REVISION))
+        self.assertEqual(self.check(records, trusted_foundation_authorities=both)["status"], "PASS")
+        conflicting = (both[0], synthetic_authority(OTHER_REVISION, frozenset({"short_text"})))
+        result = self.check(records, trusted_foundation_authorities=conflicting)
+        self.assertEqual(result["status"], "BLOCKED")
+        self.assertIn("PRODUCT_RECIPE_AUTHORITY_CONFLICT", codes(result))
+        changed_definition = (both[0], synthetic_authority(OTHER_REVISION, digest="c" * 64))
+        result = self.check(records, trusted_foundation_authorities=changed_definition)
+        self.assertEqual(result["status"], "BLOCKED")
+        self.assertIn("PRODUCT_RECIPE_AUTHORITY_CONFLICT", codes(result))
+
+    def test_foundation_conflicting_objective_evidence_and_malformed_descriptor_block(self):
+        authority = synthetic_authority()
+        mapping = dict(authority.objectives)
+        mapping["A1/K2"] = ObjectiveContract("K2",
+            frozenset({("K2-21", "choice")}), frozenset({("K2-21", "choice")}))
+        contradictory = FoundationAuthority(REVISION, PRODUCT_PATH, PRODUCT_PATH,
+                                             authority.recipes, mapping)
+        malformed = FoundationAuthority(REVISION, PRODUCT_PATH, PRODUCT_PATH,
+                                         {"K2-21": {"branches": ["choice"]}}, mapping)
+        for descriptor in (contradictory, malformed):
+            with self.subTest(descriptor=descriptor):
+                result = self.check([stimulus(), item(), answer()],
+                                    trusted_foundation_authorities=(descriptor,))
+                self.assertEqual(result["status"], "BLOCKED")
+                self.assertFalse(result["publicationEligible"])
+
+    def test_foundation_unknown_objective_and_unproven_operation_block_not_fail(self):
+        for target in (objective_ref("A2/K2"), objective_ref("A1/K3", "K3")):
+            with self.subTest(target=target):
+                candidate = item()
+                candidate["objectiveRefs"].append(target)
+                result = self.check([stimulus(), candidate, answer()])
+                self.assertEqual(result["status"], "BLOCKED")
 
     def test_missing_wrong_revision_and_withdrawn_references(self):
         self.assertIn("REFERENCE_MISSING", codes(self.check([item(), answer()])))

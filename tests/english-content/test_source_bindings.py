@@ -8,6 +8,7 @@ import os
 import unittest
 
 from english_action.content.whole_app import WholeAppSchemas, validate_whole_app
+from english_action.content.foundation_authority import FoundationAuthority, ObjectiveContract, RecipeContract
 
 
 def identifier(prefix, number):
@@ -79,6 +80,11 @@ class SourceBindingTest(unittest.TestCase):
         if schema_valid:
             for record in records:
                 self.assertFalse(self.schemas.errors(record))
+        # This suite tests source bindings, using explicitly synthetic product authority.
+        kwargs.setdefault("trusted_foundation_authorities", (FoundationAuthority(
+            "a" * 40, "knowledge/synthetic.md", "knowledge/synthetic.md",
+            {"K2-21": RecipeContract("K2", frozenset({"choice"}), "a" * 64)},
+            {"A1/K2": ObjectiveContract("K2", frozenset({("K2-21", "choice")}))}),))
         result = validate_whole_app(records, schemas=self.schemas, **kwargs)
         self.assertFalse(result["publicationEligible"])
         return result
