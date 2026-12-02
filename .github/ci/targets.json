@@ -31,7 +31,9 @@
       "e05_from": "d216381623cb13f52ea3ee47494776f0eae57a73",
       "e05_pin": "17d9e9b462c8a7c8f55b44f00959f204b610412a",
       "int02_from": "3bb46010f0e5ca1c214b9b9f7f0f3b4c1ae03166",
-      "int02_pin": "105e6c8729f85e07b43478a679d5405212024c70"
+      "int02_pin": "105e6c8729f85e07b43478a679d5405212024c70",
+      "int01_from": "d7c30a1269766932d7b2740b4dc7dc707d2b5a3e",
+      "int01_pin": "0d0742fa95e466e88d7f17ee0762bd1204c7ca09"
     }
   }
 }
