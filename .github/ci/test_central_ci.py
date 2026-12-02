@@ -47,14 +47,13 @@ class RecoveryTests(unittest.TestCase):
                        "suites": ["one", "two"]}
         self.api = FakeAPI()
 
-    def test_oldest_missing_commits_survive_newer_success_and_batch_limit(self):
+    def test_trusted_current_head_avoids_backlog_and_redundant_execution(self):
         self.api.status_map["e" * 40] = [status("one"), status("two")]
-        work = ci.select_work(self.api, "english", self.target, "", "ci[bot]")
-        self.assertEqual([sha for sha, suites in work], self.api.hist[:3])
-        self.api.status_map.update({sha: [status("one"), status("two")]
-                                   for sha, suites in work})
-        work = ci.select_work(self.api, "english", self.target, "", "ci[bot]")
-        self.assertEqual(work, [("d" * 40, ["one", "two"])])
+        with patch.object(self.api, "statuses", wraps=self.api.statuses) as statuses:
+            self.assertEqual(ci.select_work(self.api, "english", self.target, "", "ci[bot]"), [])
+        statuses.assert_called_once_with("english", self.api.hist[-1])
+        self.assertEqual(set(self.api.status_map), {self.api.hist[-1]})
+        self.assertEqual(self.api.results, [])
 
     def test_pending_blocked_wrong_pin_and_wrong_creator_are_not_completed(self):
         for bad in [status("one", "pending"), status("one", "error"),
@@ -69,14 +68,14 @@ class RecoveryTests(unittest.TestCase):
         items = [status("one", "failure"), status("two")]
         self.api.status_map[self.api.hist[0]] = items
         work = ci.select_work(self.api, "english", self.target, "", "ci[bot]")
-        self.assertIn(self.api.hist[1], [sha for sha, _ in work])
+        self.assertEqual(work, [(self.api.hist[-1], ["one", "two"])])
         self.assertEqual(items[0]["state"], "failure")
-        self.assertEqual(work[0][0], self.api.hist[-1])  # latest first
+        self.assertEqual(self.api.results, [])
 
-    def test_latest_source_is_checked_first_without_abandoning_oldest_history(self):
+    def test_latest_source_only_is_checked_and_old_status_cannot_replace_head(self):
+        self.api.status_map[self.api.hist[-2]] = [status("one"), status("two")]
         work = ci.select_work(self.api, "english", self.target, "", "ci[bot]")
-        self.assertEqual([sha for sha, _ in work],
-                         [self.api.hist[-1], self.api.hist[0], self.api.hist[1]])
+        self.assertEqual(work, [(self.api.hist[-1], ["one", "two"])])
 
     def test_approved_locks_apply_only_after_decision_adoption(self):
         self.target["lock_from"] = "c" * 40
@@ -405,14 +404,18 @@ class RecoveryTests(unittest.TestCase):
         select.assert_not_called()
         self.assertIn("Incomplete INT-01 adoption configuration", logs.getvalue())
 
-    def test_e02_unverified_product_revision_blocks_before_private_execution(self):
+    def test_e02_e03_unverified_product_revision_blocks_before_private_execution(self):
         self.target.update(e02_from="d" * 40, e02_pin="f" * 40,
                            e02_product_revisions=["0" * 40])
-        with patch.object(ci, "verify") as verify, patch.object(ci, "record"):
-            self.assertTrue(ci.run(self.api, "english-content", self.target,
-                                   [(self.api.hist[-1], ["content-quality"])]))
-            verify.assert_not_called()
-        self.assertEqual(self.api.results[-1][3], "BLOCKED")
+        for stage in ("e02", "e03"):
+            with self.subTest(stage=stage):
+                if stage == "e03":
+                    self.target.update(e03_from="e" * 40, e03_pin="9" * 40)
+                with patch.object(ci, "verify") as verify, patch.object(ci, "record"):
+                    self.assertTrue(ci.run(self.api, "english-content", self.target,
+                                           [(self.api.hist[-1], ["content-quality"])]))
+                    verify.assert_not_called()
+                self.assertEqual(self.api.results[-1][3], "BLOCKED")
 
     def test_e02_missing_adoption_sha_is_not_silently_exempt(self):
         self.target.update(e02_from="0" * 40, e02_pin="f" * 40,
@@ -538,22 +541,32 @@ class PolicyGateTests(unittest.TestCase):
             return {"sha": getattr(self.api, "current_head", self.head)}
         raise AssertionError("Unexpected API request: " + path)
 
-    def test_head_pass_with_history_pass(self):
+    def test_head_pass_does_not_claim_historical_pass(self):
         with contextlib.redirect_stdout(io.StringIO()) as logs:
             self.assertEqual(self.execute(), 0)
-        self.assertIn('"kind": "CURRENT_HEAD_GATE", "outcome": "PASS"', logs.getvalue())
-        self.assertIn('"kind": "HISTORICAL_COMPATIBILITY_AUDIT", "outcome": "PASS"',
-                      logs.getvalue())
+        self.assertIn("CURRENT_HEAD_PASS", logs.getvalue())
+        self.assertIn("HISTORICAL_NOT_RUN", logs.getvalue())
+        self.assertNotIn("HISTORICAL_PASS", logs.getvalue())
+        self.env["CI_MODE"] = "historical"
+        with contextlib.redirect_stdout(io.StringIO()) as logs:
+            self.assertEqual(self.execute(no_work=False), 0)
+        self.assertIn("HISTORICAL_PASS", logs.getvalue())
+        self.assertNotIn("CURRENT_HEAD_PASS", logs.getvalue())
 
     def test_head_pass_with_previously_recorded_historical_failure(self):
         old_sha = self.api.hist[0]
         self.api.status_map[old_sha][0] = status("one", "failure")
         with contextlib.redirect_stdout(io.StringIO()) as logs:
             self.assertEqual(self.execute(), 0)
+        self.assertIn("CURRENT_HEAD_PASS", logs.getvalue())
+        self.assertIn("HISTORICAL_NOT_RUN", logs.getvalue())
+        self.env["CI_MODE"] = "historical"
+        with contextlib.redirect_stdout(io.StringIO()) as logs:
+            self.assertEqual(self.execute(no_work=False), 1)
         self.assertIn(old_sha, logs.getvalue())
-        self.assertIn("HISTORICAL_COMPATIBILITY_AUDIT", logs.getvalue())
-        self.assertIn("FAIL", logs.getvalue())
+        self.assertIn("HISTORICAL_FAIL", logs.getvalue())
         self.assertEqual(self.api.status_map[old_sha][0]["state"], "failure")
+        self.assertEqual(self.api.results, [])
 
     def test_head_fail_with_all_history_passing(self):
         self.api.status_map[self.head][0] = status("one", "failure")
@@ -589,10 +602,84 @@ class PolicyGateTests(unittest.TestCase):
         self.assertEqual(self.execute(), 1)
 
     def test_history_infrastructure_error_and_incomplete_history_block(self):
+        self.env["CI_MODE"] = "historical"
         self.api.status_map[self.api.hist[0]][0] = status("one", "error")
-        self.assertEqual(self.execute(), 1)
+        with contextlib.redirect_stdout(io.StringIO()) as logs:
+            self.assertEqual(self.execute(no_work=False), 1)
+        self.assertIn("HISTORICAL_BLOCKED", logs.getvalue())
         self.api.status_map[self.api.hist[0]] = [status("one")]
-        self.assertEqual(self.execute(), 1)
+        with contextlib.redirect_stdout(io.StringIO()) as logs:
+            self.assertEqual(self.execute(no_work=False), 1)
+        self.assertIn("HISTORICAL_INCOMPLETE", logs.getvalue())
+        self.assertEqual(self.api.results, [])
+
+    def test_default_current_mode_does_not_select_or_audit_history(self):
+        self.api.status_map[self.api.hist[0]] = []
+        with patch.object(self.api, "statuses", wraps=self.api.statuses) as statuses, \
+                patch.object(ci, "verify", return_value="PASS") as verify, \
+                patch.object(ci, "historical_audit", wraps=ci.historical_audit) as audit, \
+                contextlib.redirect_stdout(io.StringIO()) as output:
+            self.assertEqual(self.execute(no_work=False), 0)
+        audit.assert_not_called()
+        verify.assert_not_called()
+        self.assertTrue(all(call.args[1] == self.head for call in statuses.call_args_list))
+        self.assertIn("HISTORICAL_NOT_RUN", output.getvalue())
+
+    def test_explicit_historical_mode_is_read_only_and_reports_incomplete(self):
+        self.env["CI_MODE"] = "historical"
+        self.api.status_map[self.api.hist[0]][0] = status("one", "failure")
+        self.api.status_map[self.api.hist[1]] = []
+        with patch.object(ci, "verify", return_value="PASS") as verify, \
+                contextlib.redirect_stdout(io.StringIO()) as output:
+            self.assertEqual(self.execute(no_work=False), 1)
+        verify.assert_not_called()
+        self.assertEqual(self.api.results, [])
+        self.assertIn("HISTORICAL_INCOMPLETE", output.getvalue())
+        self.assertIn('"failed_suites": 1', output.getvalue())
+        self.assertNotIn("CURRENT_HEAD_PASS", output.getvalue())
+
+    def test_current_missing_or_untrusted_evidence_executes_only_missing_suites(self):
+        for evidence in ([], [status("one", pin="f" * 40)],
+                         [status("one", workflow="f" * 40)],
+                         [status("one", creator="foreign")],
+                         [status("one", url="https://example.org/untrusted")]):
+            with self.subTest(evidence=evidence):
+                self.api.results.clear()
+                self.api.status_map[self.head] = evidence + [status("two")]
+                with patch.object(ci, "verify", return_value="PASS") as verify, \
+                        contextlib.redirect_stdout(io.StringIO()):
+                    self.assertEqual(self.execute(no_work=False), 0)
+                verify.assert_called_once()
+                self.assertEqual(verify.call_args.args[1], self.head)
+                self.assertEqual(verify.call_args.args[3], "one")
+                self.assertEqual([r[3] for r in self.api.results], ["RUNNING", "PASS"])
+
+    def test_trusted_current_failure_cannot_be_relabelled_pass(self):
+        self.api.status_map[self.head] = [status("one", "failure"), status("two")]
+        with patch.object(ci, "verify") as verify, contextlib.redirect_stdout(io.StringIO()) as logs:
+            self.assertEqual(self.execute(no_work=False), 1)
+        verify.assert_not_called()
+        self.assertIn("CURRENT_HEAD_FAIL", logs.getvalue())
+        self.assertEqual(self.api.results, [])
+
+    def test_historical_mode_rejects_exact_sha_and_unknown_mode(self):
+        self.env.update(CI_MODE="historical", SOURCE_SHA=self.api.hist[0])
+        with self.assertRaisesRegex(ci.Blocked, "does not accept an exact SHA"):
+            self.execute(no_work=False)
+        self.env.update(CI_MODE="unknown", SOURCE_SHA="")
+        with self.assertRaisesRegex(ci.Blocked, "Unsupported CI mode"):
+            self.execute(no_work=False)
+        self.assertEqual(self.api.results, [])
+
+    def test_head_moves_while_reading_final_statuses(self):
+        def statuses(repo, sha):
+            self.api.current_head = "f" * 40
+            return self.api.status_map.get(sha, [])
+        with patch.object(self.api, "statuses", side_effect=statuses), \
+                contextlib.redirect_stdout(io.StringIO()) as logs:
+            self.assertEqual(self.execute(), 1)
+        self.assertIn("CURRENT_HEAD_BLOCKED", logs.getvalue())
+        self.assertNotIn("CURRENT_HEAD_PASS", logs.getvalue())
 
     def test_invalid_engine_pin_blocks_before_work(self):
         self.target["pin"] = "main"
@@ -603,17 +690,22 @@ class PolicyGateTests(unittest.TestCase):
         def move_head(api, repo, target, work, **kwargs):
             self.api.current_head = "f" * 40
             return False
-        with patch.object(ci, "run", side_effect=move_head):
+        with patch.object(ci, "run", side_effect=move_head), \
+                contextlib.redirect_stdout(io.StringIO()) as logs:
             self.assertEqual(self.execute(), 1)
+        self.assertIn("CURRENT_HEAD_BLOCKED", logs.getvalue())
+        self.assertNotIn("CURRENT_HEAD_PASS", logs.getvalue())
 
     def test_manual_historical_test_fail_does_not_fail_passing_head(self):
         self.env["SOURCE_SHA"] = self.api.hist[0]
         with patch.object(ci, "verify", return_value="FAIL"), \
                 contextlib.redirect_stdout(io.StringIO()) as logs:
             self.assertEqual(self.execute(no_work=False), 0)
-        self.assertIn('"kind": "HISTORICAL_TEST_FAILURE"', logs.getvalue())
-        self.assertIn('"kind": "CURRENT_HEAD_GATE", "outcome": "PASS"',
-                      logs.getvalue())
+        self.assertIn('"outcome": "FAIL"', logs.getvalue())
+        self.assertIn("HISTORICAL_NOT_RUN", logs.getvalue())
+        self.assertIn("CURRENT_HEAD_PASS", logs.getvalue())
+        self.assertEqual([result[1] for result in self.api.results],
+                         [self.api.hist[0]] * 4)
 
     def test_manual_historical_rerun_cannot_skip_failing_head(self):
         self.env["SOURCE_SHA"] = self.api.hist[0]
@@ -923,6 +1015,104 @@ class IsolationTests(unittest.TestCase):
                     self.assertEqual(json.loads(env["ENGLISH_PRODUCT_AUTHORITY_ROOTS"]), roots)
                 else:
                     self.assertNotIn("ENGLISH_PRODUCT_AUTHORITY_ROOTS", env)
+
+    def test_mandatory_count_cannot_bypass_summary_collection(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with self.assertRaises(ci.Blocked):
+                ci.command([sys.executable, "-c", "pass"], Path(tmp), expected_tests=8)
+
+    def test_e02_e03_mandatory_regressions_execute_with_exact_counts(self):
+        real_command = ci.command
+        revisions = ["d" * 40, "e" * 40]
+        for stage, filename, count in (
+                ("e02", "test_foundation_recipe_authority.py", 8),
+                ("e03", "test_exam_composition.py", 21)):
+            for mode in ("pass", "missing", "symlink", "parent-symlink",
+                         "tests-symlink", "zero", "few", "many", "skip",
+                         "failure", "error", "missing-summary", "incomplete-summary",
+                         "inactive"):
+                with self.subTest(stage=stage, mode=mode), tempfile.TemporaryDirectory() as tmp, \
+                        patch.dict(os.environ, {"RUNNER_TEMP": tmp, "GITHUB_SHA": "c" * 40,
+                                                "CENTRAL_CI_TOKEN": "never-pass",
+                                                "ENGLISH_PRODUCT_AUTHORITY_ROOTS": "untrusted"}):
+                    target = {"pin": "b" * 40, "e02_active": stage == "e03" or mode != "inactive",
+                              "e03_active": stage == "e03" and mode != "inactive",
+                              "e02_product_revisions": revisions}
+                    roots = {}
+                    def checkout(repo, sha, path, token=None):
+                        if repo == "english":
+                            path.mkdir()
+                            roots[sha] = str(path)
+                            return
+                        self.synthetic_content_checkout(repo, sha, path, token)
+                        if repo != "english-content":
+                            return
+                        integration = path / "tests" / "integration"
+                        if mode == "tests-symlink":
+                            alternate = path / "alternate-tests"
+                            alternate.mkdir()
+                            integration.parent.symlink_to(alternate, target_is_directory=True)
+                        elif mode == "parent-symlink":
+                            alternate = path / "alternate-integration"
+                            alternate.mkdir()
+                            integration.parent.mkdir()
+                            integration.symlink_to(alternate, target_is_directory=True)
+                        integration.mkdir(parents=True, exist_ok=True)
+                        for name in ("foundation_authority.py", "exam_authority.py"):
+                            (integration / name).touch()
+                        for name, expected in (("test_foundation_recipe_authority.py", 8),
+                                               ("test_exam_composition.py", 21)):
+                            selected = name == filename
+                            test_file = integration / name
+                            if selected and mode in ("missing", "inactive"):
+                                continue
+                            if selected and mode == "symlink":
+                                test_file.symlink_to(integration / "foundation_authority.py")
+                                continue
+                            total = ({"zero": 0, "few": expected - 1, "many": expected + 1}
+                                     .get(mode, expected) if selected else expected)
+                            source = "import unittest\nclass Cases(unittest.TestCase):\n"
+                            if not total:
+                                source += "    pass\n"
+                            for n in range(total):
+                                body = ({"skip": "self.skipTest('private')",
+                                         "failure": "self.fail('private')",
+                                         "error": "raise RuntimeError('private')"}
+                                        .get(mode, "pass") if selected and n == 0 else "pass")
+                                source += f"    def test_{n:02d}(self): {body}\n"
+                            test_file.write_text(source)
+                    observed = []
+                    def execute(args, cwd, **kwargs):
+                        if filename not in args:
+                            return True
+                        observed.append(kwargs["expected_tests"])
+                        self.assertEqual(json.loads(kwargs["env"]["ENGLISH_PRODUCT_AUTHORITY_ROOTS"]), roots)
+                        self.assertNotIn("CENTRAL_CI_TOKEN", kwargs["env"])
+                        if mode == "missing-summary":
+                            args = [sys.executable, "-c", "pass"]
+                        elif mode == "incomplete-summary":
+                            args = [sys.executable, "-c",
+                                    f"import sys; print('Ran {count} tests in 0.01s', file=sys.stderr)"]
+                        else:
+                            args = [sys.executable, *args[1:]]
+                        return real_command(args, cwd, **kwargs)
+                    with patch.object(ci, "checkout", side_effect=checkout) as checked, \
+                            patch.object(ci, "command", side_effect=execute), \
+                            contextlib.redirect_stdout(io.StringIO()) as output:
+                        if mode in ("missing", "symlink", "parent-symlink", "tests-symlink",
+                                    "zero", "few", "many", "missing-summary", "incomplete-summary"):
+                            with self.assertRaises(ci.Blocked):
+                                ci.verify("english-content", "a" * 40, target, "content-quality", "secret")
+                        else:
+                            outcome = ci.verify("english-content", "a" * 40, target, "content-quality", "secret")
+                            self.assertEqual(outcome, "FAIL" if mode in ("skip", "failure", "error") else "PASS")
+                    if mode in ("missing", "symlink", "parent-symlink", "tests-symlink", "inactive"):
+                        self.assertEqual(observed, [])
+                    else:
+                        self.assertEqual(observed, [count])
+                    self.assertNotIn("private", output.getvalue())
+                    self.assertIn(("english-action", target["pin"]),
+                                  [call.args[:2] for call in checked.call_args_list])
 
     def test_e04_explicit_actual_schema_regression_is_required_and_isolated(self):
         target = {"pin": "8" * 40, "e02_active": True, "e03_active": True,
@@ -1363,6 +1553,19 @@ class WorkflowBoundaryTests(unittest.TestCase):
         self.assertRegex(workflow, r"permissions:\s*\n\s*contents: read")
         self.assertIn("CENTRAL_CI_TOKEN: " + "$" + "{{ secrets.english }}", workflow)
         self.assertNotRegex(workflow, r"contents:\s*write|secrets:\s*inherit|(?i:mongodb(?:\+srv)?:|git push|git commit|npm publish)")
+
+    def test_current_default_and_explicit_historical_dispatch(self):
+        workflow = (ci.ROOT.parent / "workflows/central-private-ci.yml").read_text()
+        caller = (ci.ROOT.parent / "workflows/python-quality.yml").read_text()
+        self.assertIn("cron: '17 3 * * *'", workflow)
+        self.assertEqual(workflow.count("cron:"), 1)
+        self.assertIn("options: [current, historical]", workflow)
+        self.assertIn("default: current", workflow)
+        self.assertIn("github.event_name == 'workflow_dispatch' && inputs.mode || 'current'", workflow)
+        self.assertIn("workflow_call:", workflow)
+        self.assertIn("source_sha:", workflow)
+        self.assertIn("if: github.event_name == 'push'", caller)
+        self.assertIn("uses: ./.github/workflows/central-private-ci.yml", caller)
 
     def test_central_discovery_only_targets_the_two_authorized_repositories(self):
         self.assertEqual(set(ci.CONFIG["targets"]), {"english", "english-content"})

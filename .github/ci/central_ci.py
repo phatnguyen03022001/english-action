@@ -1,7 +1,7 @@
-"""Bounded exact-SHA CI; GitHub commit statuses are the recovery ledger.
+"""Exact-SHA current-head CI and explicit read-only historical audit.
 
 Only repository/SHA/pins and redacted outcomes may leave runner scratch.
-No source writes, publication, cache, artifact upload or latest-only cursor.
+No source writes, publication, cache or artifact upload.
 """
 import base64
 import json
@@ -142,6 +142,10 @@ def current_head_gate(api, repo, head, target, creator, workflow_sha):
     outcomes = {suite: trusted_outcome(latest.get(CONTEXT + suite),
                                       target["pin"], creator, workflow_sha)
                 for suite in target["suites"]}
+    current = valid_sha(api.request(
+        f"/repos/{CONFIG['owner']}/{repo}/commits/main")["sha"])
+    if current != head:
+        raise Blocked("main advanced during verification")
     if any(value not in {"PASS", "FAIL"} for value in outcomes.values()):
         result = "BLOCKED"
     elif any(value == "FAIL" for value in outcomes.values()):
@@ -152,6 +156,7 @@ def current_head_gate(api, repo, head, target, creator, workflow_sha):
                       "repository": f"{CONFIG['owner']}/{repo}",
                       "source_sha": head, "workflow_sha": workflow_sha,
                       "pin": target["pin"], "outcome": result,
+                      "status": "CURRENT_HEAD_" + result,
                       "suites": {suite: outcome or "UNTRUSTED_OR_MISSING"
                                  for suite, outcome in outcomes.items()}},
                      sort_keys=True), flush=True)
@@ -279,7 +284,8 @@ def historical_audit(api, repo, target, history, creator, workflow_sha):
                       "repository": f"{CONFIG['owner']}/{repo}",
                       "workflow_sha": workflow_sha, "pin": target["pin"],
                       "pins": sorted({entry["pin"] for entry in targets.values()}),
-                      "outcome": result, "failed_suites": len(failures),
+                      "outcome": result, "status": "HISTORICAL_" + result,
+                      "failed_suites": len(failures),
                       "blocked_suites": blocked, "incomplete_suites": incomplete},
                      sort_keys=True), flush=True)
     return result
@@ -293,21 +299,12 @@ def select_work(api, repo, target, manual_sha, creator, *, history=None, workflo
         if manual_sha not in history:
             raise Blocked("Manual SHA must belong to main at/after migration baseline")
         return [(manual_sha, target["suites"])]
-    # Verify the latest source revision promptly; still catch up every older
-    # immutable revision (oldest first) in the remaining bounded slots.
+    # Only the immutable current head is eligible for automatic execution.
+    # Historical evidence is inspected separately; exact-SHA dispatch is explicit.
     latest = history[-1]
-    pending = [suite for suite in target["suites"]
-               if suite not in completed_suites(api.statuses(repo, latest), targets[latest], creator,
-                                               workflow_sha)]
-    work = [(latest, pending)] if pending else []
-    for sha in history[:-1]:
-        done = completed_suites(api.statuses(repo, sha), targets[sha], creator)
-        missing = [suite for suite in target["suites"] if suite not in done]
-        if missing:
-            work.append((sha, missing))
-            if len(work) == CONFIG["batch_size"]:
-                break
-    return work
+    done = completed_suites(api.statuses(repo, latest), targets[latest], creator, workflow_sha)
+    pending = [suite for suite in target["suites"] if suite not in done]
+    return [(latest, pending)] if pending else []
 
 
 def lock_revisions(api, repo, target, *, history=None):
@@ -333,6 +330,8 @@ def clean_env():
 
 
 def command(args, cwd, env=None, timeout=300, *, test_counts=None, expected_tests=None):
+    if expected_tests is not None and test_counts is None:
+        raise Blocked("Mandatory unittest count requires summary collection")
     try:
         # Only unittest's numeric terminal summary may leave private scratch.
         # All stdout and the raw diagnostic bytes remain redacted.
@@ -352,16 +351,35 @@ def command(args, cwd, env=None, timeout=300, *, test_counts=None, expected_test
                 total = int(totals[-1])
                 if total == 0 or (expected_tests is not None and total != expected_tests):
                     raise Blocked("Unexpected unittest discovery count; details redacted")
-                skipped = re.findall(rb"skipped=([0-9]{1,12})", tail)
-                failures = re.findall(rb"failures=([0-9]{1,12})", tail)
-                errors = re.findall(rb"errors=([0-9]{1,12})", tail)
-                test_counts.append({"tests": total,
-                                    "skipped": int(skipped[-1]) if skipped else 0,
-                                    "failures": int(failures[-1]) if failures else 0,
-                                    "errors": int(errors[-1]) if errors else 0})
-                if expected_tests is not None and any(
-                        test_counts[-1][key] for key in ("skipped", "failures", "errors")):
-                    return False
+                if expected_tests is not None:
+                    # Require one complete terminal unittest summary, not a
+                    # stray discovery count or an arbitrary diagnostic counter.
+                    summary = re.search(
+                        rb"(?m)^Ran [0-9]{1,12} tests? in [0-9]+(?:\.[0-9]+)?s\r?\n"
+                        rb"(?:\r?\n)*(OK|FAILED)(?: \(([^\r\n]+)\))?\s*\Z", tail)
+                    if len(totals) != 1 or summary is None:
+                        raise Blocked("Incomplete unittest summary; details redacted")
+                    counters = {}
+                    for field in (summary[2] or b"").split(b", ") if summary[2] else ():
+                        match = re.fullmatch(
+                            rb"(skipped|failures|errors|expected failures|unexpected successes)=([0-9]{1,12})",
+                            field)
+                        if match is None or match[1] in counters:
+                            raise Blocked("Invalid unittest summary; details redacted")
+                        counters[match[1]] = int(match[2])
+                    test_counts.append({"tests": total, **{
+                        key.decode(): counters.get(key, 0)
+                        for key in (b"skipped", b"failures", b"errors")}})
+                    if summary[1] != b"OK" or any(counters.values()):
+                        return False
+                else:
+                    skipped = re.findall(rb"skipped=([0-9]{1,12})", tail)
+                    failures = re.findall(rb"failures=([0-9]{1,12})", tail)
+                    errors = re.findall(rb"errors=([0-9]{1,12})", tail)
+                    test_counts.append({"tests": total,
+                                        "skipped": int(skipped[-1]) if skipped else 0,
+                                        "failures": int(failures[-1]) if failures else 0,
+                                        "errors": int(errors[-1]) if errors else 0})
         return result.returncode == 0
     except (OSError, subprocess.TimeoutExpired):
         raise Blocked("Command unavailable or timed out; details redacted") from None
@@ -414,10 +432,11 @@ def verify(repo, sha, target, suite, token):
                 required.append("test_diagnostic_limits.py")
             if target.get("int01_active"):
                 required.append("test_answer_ownership.py")
-                if (source / "tests").is_symlink() or (source / "tests" / "integration").is_symlink():
-                    raise Blocked("Required version-bound private integration unavailable; details redacted")
+            integration = source / "tests" / "integration"
+            if (source / "tests").is_symlink() or integration.is_symlink():
+                raise Blocked("Required version-bound private integration unavailable; details redacted")
             for filename in required:
-                regression_path = source / "tests" / "integration" / filename
+                regression_path = integration / filename
                 if not regression_path.is_file() or regression_path.is_symlink():
                     raise Blocked("Required version-bound private integration unavailable; details redacted")
             for n, revision in enumerate(target["e02_product_revisions"]):
@@ -437,6 +456,8 @@ def verify(repo, sha, target, suite, token):
             env.pop("ENGLISH_CONTENT_SCHEMA_ROOT", None)
         env["RUNNER_TEMP"] = str(root)
         regression_command = None
+        e02_command = None
+        e03_command = None
         e04_command = None
         e05_command = None
         int02_command = None
@@ -457,6 +478,14 @@ def verify(repo, sha, target, suite, token):
                 regression_command = [str(python), "-m", "unittest", "discover",
                                       "-s", str(regression.parent), "-p", regression.name, "-v"]
                 commands.append(regression_command)
+            if repo == "english-content" and target.get("e02_active"):
+                e02_command = [str(python), "-m", "unittest", "discover",
+                               "-s", "tests/integration", "-p", "test_foundation_recipe_authority.py", "-v"]
+                commands.append(e02_command)
+            if repo == "english-content" and target.get("e03_active"):
+                e03_command = [str(python), "-m", "unittest", "discover",
+                               "-s", "tests/integration", "-p", "test_exam_composition.py", "-v"]
+                commands.append(e03_command)
             if repo == "english-content" and target.get("e04_active"):
                 e04_command = [str(python), "-m", "unittest", "discover",
                                "-s", "tests/integration", "-p", "test_audio_alignment.py", "-v"]
@@ -491,10 +520,12 @@ def verify(repo, sha, target, suite, token):
             env=({**env, "ENGLISH_CONTENT_SCHEMA_ROOT": str(schema_root)}
                  if args is regression_command else
                  {**env, "ENGLISH_PRODUCT_AUTHORITY_ROOTS": json.dumps(product_roots)}
-                 if (args is private_command or args is e05_command or args is int02_command
+                 if (args is private_command or args is e02_command or args is e03_command
+                     or args is e05_command or args is int02_command
                      or args is int01_command) and product_roots else env),
             test_counts=counts if args[1:3] == ["-m", "unittest"] else None,
-            expected_tests=(9 if args is regression_command else 21 if args is e04_command
+            expected_tests=(9 if args is regression_command else 8 if args is e02_command
+                            else 21 if args is e03_command or args is e04_command
                             else 23 if args is e05_command else 6 if args is int02_command
                             else 12 if args is int01_command else None),
         ) for args in commands]
@@ -572,6 +603,11 @@ def main():
         raise Blocked("Configure the english Actions secret in english-action")
     repository = os.environ.get("SOURCE_REPOSITORY", "all") or "all"
     manual_sha = os.environ.get("SOURCE_SHA", "")
+    mode = os.environ.get("CI_MODE", "current")
+    if mode not in {"current", "historical"}:
+        raise Blocked("Unsupported CI mode")
+    if mode == "historical" and manual_sha:
+        raise Blocked("Historical audit does not accept an exact SHA")
     if repository not in {"all", *CONFIG["targets"]}:
         raise Blocked("Unsupported repository")
     if manual_sha and repository == "all":
@@ -594,32 +630,41 @@ def main():
                 raise Blocked("Incomplete INT-01 adoption configuration")
             history = api.history(repo, target)
             head = history[-1]
-            snapshots[repo] = head
-            work = select_work(api, repo, target, manual_sha, creator,
-                               history=history, workflow_sha=workflow_sha)
-            bad |= run(api, repo, target, work, head_sha=head, history=history)
-            # This gate is independent of work selection, even on a no-op
-            # schedule or an explicit manual rerun of an older revision.
             current_target = revision_targets(target, history)[head]
-            bad |= current_head_gate(api, repo, head, current_target, creator, workflow_sha) != "PASS"
-            # Historical test failures are diagnostics; incomplete/untrusted
-            # coverage and infrastructure failures are blocking.
-            audit = historical_audit(api, repo, target, history, creator, workflow_sha)
-            bad |= audit in {"BLOCKED", "INCOMPLETE"}
+            if mode == "historical":
+                bad |= historical_audit(api, repo, target, history, creator, workflow_sha) != "PASS"
+            else:
+                print(json.dumps({"repository": f"{CONFIG['owner']}/{repo}",
+                                  "status": "HISTORICAL_NOT_RUN"}), flush=True)
+                work = select_work(api, repo, target, manual_sha, creator,
+                                   history=history, workflow_sha=workflow_sha)
+                bad |= run(api, repo, target, work, head_sha=head, history=history)
+            snapshots[repo] = (head, current_target)
         except Blocked as error:
             print(f"BLOCKED: {repo}; {error}", flush=True)
+            print(json.dumps({"repository": f"{CONFIG['owner']}/{repo}",
+                              "status": "CURRENT_HEAD_BLOCKED" if mode == "current"
+                              else "HISTORICAL_BLOCKED"}), flush=True)
             bad = True
     # Recheck after both repositories: a newly advanced main cannot inherit
     # another revision's PASS, including when main moves during the second repo.
-    for repo, head in snapshots.items():
+    for repo, (head, current_target) in snapshots.items():
         try:
-            current = valid_sha(api.request(
-                f"/repos/{CONFIG['owner']}/{repo}/commits/main")["sha"])
-            if current != head:
-                print(f"BLOCKED: {repo}; main advanced during verification", flush=True)
-                bad = True
-        except (Blocked, KeyError, TypeError):
-            print(f"BLOCKED: {repo}; main identity unavailable", flush=True)
+            if mode == "current":
+                # Independent of work selection, even on a no-op or manual
+                # rerun of an older revision. Never accept a stale head.
+                bad |= current_head_gate(api, repo, head, current_target, creator, workflow_sha) != "PASS"
+            else:
+                current = valid_sha(api.request(
+                    f"/repos/{CONFIG['owner']}/{repo}/commits/main")["sha"])
+                if current != head:
+                    raise Blocked("main advanced during verification")
+        except (Blocked, KeyError, TypeError) as error:
+            reason = str(error) if isinstance(error, Blocked) else "main identity or gate unavailable"
+            print(f"BLOCKED: {repo}; {reason}", flush=True)
+            print(json.dumps({"repository": f"{CONFIG['owner']}/{repo}",
+                              "status": "CURRENT_HEAD_BLOCKED" if mode == "current"
+                              else "HISTORICAL_BLOCKED"}), flush=True)
             bad = True
     return int(bad)
 
