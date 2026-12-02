@@ -4,6 +4,9 @@ Only repository/SHA/pins and redacted outcomes may leave runner scratch.
 No source writes, publication, cache or artifact upload.
 """
 import base64
+from datetime import datetime
+from functools import cache
+import io
 import json
 import os
 from pathlib import Path
@@ -13,6 +16,7 @@ import sys
 import tempfile
 import urllib.error
 import urllib.request
+import zipfile
 
 ROOT = Path(__file__).resolve().parent
 CONFIG = json.loads((ROOT / "targets.json").read_text())
@@ -28,6 +32,15 @@ def valid_sha(value):
     if not isinstance(value, str) or not SHA.fullmatch(value):
         raise Blocked("Full immutable lowercase SHA required")
     return value
+
+
+class LogRedirect(urllib.request.HTTPRedirectHandler):
+    """GitHub log downloads redirect to a signed URL, without API credentials."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if not newurl.startswith("https://"):
+            raise Blocked("Historical log redirect is not HTTPS")
+        return urllib.request.Request(newurl, method="GET")
 
 
 class GitHub:
@@ -82,6 +95,63 @@ class GitHub:
     def statuses(self, repo, sha):
         path = f"/repos/{CONFIG['owner']}/{repo}/commits/{sha}/statuses"
         return [item for page in self.pages(path) for item in page]
+
+    @cache
+    def public_history(self, workflow_sha):
+        prefix = f"/repos/{CONFIG['owner']}/english-action/commits"
+        commits = {valid_sha(item["sha"]) for page in self.pages(
+            prefix + "?sha=" + valid_sha(workflow_sha)) for item in page}
+        if workflow_sha not in commits:
+            raise Blocked("Public workflow history unavailable")
+        return commits
+
+    @cache
+    def workflow_config(self, workflow_sha):
+        path = (f"/repos/{CONFIG['owner']}/english-action/contents/.github/ci/targets.json"
+                f"?ref={valid_sha(workflow_sha)}")
+        try:
+            item = self.request(path)
+            return json.loads(base64.b64decode(item["content"]))
+        except (Blocked, ValueError, KeyError, TypeError):
+            return None
+
+    def run_logs(self, run_id, attempt):
+        path = (f"/repos/{CONFIG['owner']}/english-action/actions/runs/"
+                f"{run_id}/attempts/{attempt}/logs")
+        request = urllib.request.Request("https://api.github.com" + path,
+            headers={"Authorization": "Bearer " + self.token,
+                     "Accept": "application/vnd.github+json",
+                     "X-GitHub-Api-Version": "2022-11-28"})
+        limit = 32 * 1024 * 1024
+        try:
+            with urllib.request.build_opener(LogRedirect()).open(request, timeout=30) as response:
+                data = response.read(limit + 1)
+            if len(data) > limit:
+                raise Blocked("Historical log archive exceeds safety limit")
+            return data
+        except (OSError, ValueError):
+            raise Blocked("Historical log unavailable; details redacted") from None
+
+    @cache
+    def historical_run(self, run_id):
+        if not isinstance(run_id, str) or not re.fullmatch(r"[1-9][0-9]*", run_id):
+            return None
+        prefix = f"/repos/{CONFIG['owner']}/english-action/actions/runs/{run_id}"
+        try:
+            meta = self.request(prefix)
+        except Blocked:
+            return None
+        if not isinstance(meta, dict):
+            return None
+        attempts = meta.get("run_attempt")
+        records, unavailable = [], []
+        if isinstance(attempts, int) and 1 <= attempts <= 1000:
+            for attempt in range(1, attempts + 1):
+                try:
+                    records.extend(historical_log_records(self.run_logs(run_id, attempt), attempt))
+                except Blocked:
+                    unavailable.append(attempt)
+        return {"meta": meta, "records": records, "unavailable_attempts": unavailable}
 
     def status(self, repo, sha, suite, outcome, pin):
         states = {"PASS": "success", "FAIL": "failure",
@@ -255,38 +325,237 @@ def revision_targets(target, history):
     return result
 
 
+def historical_log_records(data, attempt):
+    """Read only the central job's structured records; never emit raw log text."""
+    limit = 32 * 1024 * 1024
+    records = []
+    try:
+        with zipfile.ZipFile(io.BytesIO(data)) as archive:
+            size = 0
+            found = False
+            for member in archive.infolist():
+                name = member.filename
+                if not re.fullmatch(r"[0-9]+_(?:central-private-verification _ )?verify-private-revisions\.txt", name):
+                    continue
+                found = True
+                size += member.file_size
+                if size > limit:
+                    raise Blocked("Historical log contents exceed safety limit")
+                with archive.open(member) as stream:
+                    for line in stream:
+                        if b'"source_sha"' not in line or b'"outcome"' not in line:
+                            continue
+                        try:
+                            prefix, body = line.split(b"{", 1)
+                            timestamp = prefix.decode().strip()
+                            if evidence_time(timestamp) is None:
+                                continue
+                            record = json.loads(b"{" + body)
+                            keys = ("repository", "source_sha", "workflow_sha", "pin", "suite", "outcome")
+                            records.append({**{key: record[key] for key in keys},
+                                            "timestamp": timestamp, "attempt": attempt})
+                        except (ValueError, KeyError, TypeError):
+                            continue
+            if not found:
+                raise Blocked("Central historical job log unavailable")
+    except (OSError, ValueError, zipfile.BadZipFile, RuntimeError):
+        raise Blocked("Historical log archive unavailable; details redacted") from None
+    return records
+
+
+def evidence_time(value):
+    if not isinstance(value, str) or not re.fullmatch(
+            r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]{1,9})?Z", value):
+        return None
+    try:
+        return datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+
+
+def historical_declared_pins(target, history, public_history):
+    """Documented source pin intervals are distinct from required CI compatibility."""
+    boundaries = target.get("historical_pins")
+    if boundaries is None:
+        return dict.fromkeys(history, None)
+    if not isinstance(boundaries, list) or not boundaries:
+        raise Blocked("Invalid historical pin boundaries")
+    pairs = list(boundaries)
+    for name in ("e02", "e03", "e04", "e05", "int02", "int01"):
+        if f"{name}_from" in target:
+            pairs.append([target[f"{name}_from"], target.get(f"{name}_pin")])
+    previous = -1
+    result = {}
+    for pair in pairs:
+        if not isinstance(pair, list) or len(pair) != 2:
+            raise Blocked("Invalid historical pin boundary")
+        boundary, pin = map(valid_sha, pair)
+        if boundary not in history or history.index(boundary) <= previous:
+            raise Blocked("Historical pin boundary absent or out of order in verified main history")
+        if pin not in public_history:
+            raise Blocked("Historical Engine pin absent from verified public history")
+        index = history.index(boundary)
+        if previous < 0 and index != 0:
+            raise Blocked("Historical pin boundaries do not cover migration baseline")
+        for sha in history[index:]:
+            result[sha] = pin
+        previous = index
+    if boundaries[-1][1] != target["pin"]:
+        raise Blocked("Historical pin boundaries do not reach F01 compatibility pin")
+    f01_from = target.get("f01_from")
+    if f01_from is not None and (valid_sha(f01_from) not in history
+            or history.index(f01_from) > history.index(boundaries[-1][0])):
+        raise Blocked("F01 schema adoption absent or out of order in verified main history")
+    return result
+
+
+def historical_status(api, repo, sha, suite, item, creator, public_history):
+    """Validate a status against the originating immutable workflow and execution log."""
+    description = item.get("description")
+    match = re.fullmatch(r"(PASS|FAIL|BLOCKED|RUNNING) wf=([0-9a-f]{40}) pin=([0-9a-f]{40})",
+                         description) if isinstance(description, str) else None
+    url = item.get("target_url")
+    run_match = (re.fullmatch(rf"https://github\.com/{re.escape(CONFIG['owner'])}/english-action/actions/runs/([1-9][0-9]*)", url)
+                 if isinstance(url, str) else None)
+    run_id = run_match[1] if run_match else None
+    timestamp = evidence_time(item.get("created_at"))
+    outcome, workflow, pin = match.groups() if match else (None, None, None)
+
+    def gap(classification, reason):
+        return classification, pin, None, {"reason": reason, "workflow_sha": workflow,
+            "run_id": run_id, "status_timestamp": item["created_at"] if timestamp else None}
+
+    if match is None:
+        return gap("INVALID_ATTRIBUTION", "MALFORMED_DESCRIPTION")
+    if (not isinstance(item.get("creator"), dict) or run_id is None
+            or trusted_outcome(item, pin, creator, workflow) != outcome or timestamp is None):
+        return gap("INVALID_ATTRIBUTION", "STATUS_INTEGRITY")
+    if item.get("url") != f"https://api.github.com/repos/{CONFIG['owner']}/{repo}/statuses/{sha}":
+        return gap("INVALID_ATTRIBUTION", "SOURCE_MISMATCH")
+    if not {workflow, pin} <= public_history:
+        return gap("INVALID_ATTRIBUTION", "UNKNOWN_PUBLIC_REVISION")
+    config = api.workflow_config(workflow)
+    if config is None:
+        return gap("UNVERIFIED", "WORKFLOW_CONFIG_UNAVAILABLE")
+    configured = config.get("targets") if isinstance(config, dict) else None
+    configured = configured.get(repo) if isinstance(configured, dict) else None
+    if not isinstance(configured, dict) or not isinstance(configured.get("suites"), list):
+        return gap("INVALID_ATTRIBUTION", "INVALID_WORKFLOW_CONFIG")
+    pins = {value for key, value in configured.items()
+            if (key == "pin" or key.endswith("_pin")) and isinstance(value, str)}
+    if pin not in pins or suite not in configured["suites"]:
+        return gap("INVALID_ATTRIBUTION", "WORKFLOW_CONTRACT_MISMATCH")
+    run = api.historical_run(run_id)
+    if run is None:
+        return gap("UNVERIFIED", "RUN_UNAVAILABLE")
+    meta = run.get("meta", {})
+    if (not isinstance(meta, dict) or meta.get("id") != int(run_id) or meta.get("head_sha") != workflow
+            or meta.get("head_branch") != "main"
+            or meta.get("path") not in {".github/workflows/central-private-ci.yml",
+                                       ".github/workflows/python-quality.yml"}
+            or meta.get("event") not in {"push", "schedule", "workflow_dispatch"}):
+        return gap("INVALID_ATTRIBUTION", "RUN_IDENTITY_MISMATCH")
+    if outcome == "RUNNING":
+        # Pending is not proof of execution or a terminal outcome.
+        return "RUNNING", pin, None, None
+    if meta.get("status") != "completed" or not isinstance(meta.get("run_attempt"), int):
+        return gap("UNVERIFIED", "RUN_NOT_COMPLETE")
+    expected = {"repository": f"{CONFIG['owner']}/{repo}", "source_sha": sha,
+                "workflow_sha": workflow, "pin": pin, "suite": suite, "outcome": outcome}
+    matching = []
+    for record in run.get("records", []):
+        if not all(record.get(key) == value for key, value in expected.items()):
+            continue
+        logged_at = evidence_time(record.get("timestamp"))
+        attempt = record.get("attempt")
+        if (logged_at is not None and isinstance(attempt, int)
+                and 1 <= attempt <= meta["run_attempt"]
+                # Status creation precedes record(); allow bounded API/runner clock skew.
+                and abs((logged_at - timestamp).total_seconds()) <= 60):
+            matching.append((abs((logged_at - timestamp).total_seconds()), record))
+    if not matching:
+        if run.get("unavailable_attempts"):
+            return gap("UNVERIFIED", "EXECUTION_LOG_UNAVAILABLE")
+        return gap("INVALID_ATTRIBUTION", "EXECUTION_RECORD_MISMATCH")
+    record = min(matching, key=lambda pair: pair[0])[1]
+    return outcome, pin, {**expected, "status_context": CONTEXT + suite,
+                          "status_creator": creator, "status_state": item["state"],
+                          "status_timestamp": item["created_at"], "execution_timestamp": record["timestamp"],
+                          "diagnostic_run": url, "run_attempt": record["attempt"]}, None
+
+
 def historical_audit(api, repo, target, history, creator, workflow_sha):
     targets = revision_targets(target, history)
-    failures = []
-    blocked = incomplete = 0
+    public_history = api.public_history(workflow_sha)
+    declared = historical_declared_pins(target, history, public_history)
+    counts = dict.fromkeys(("trusted_pass_suites", "failed_suites", "historical_blocked_suites",
+                            "trusted_pass_statuses", "trusted_fail_statuses", "trusted_blocked_statuses",
+                            "blocked_suites", "incomplete_suites", "invalid_attribution_suites",
+                            "missing_evidence_suites", "missing_status_suites", "unverified_suites", "other_pin_evidence_suites",
+                            "wrong_pin_only_suites", "compatibility_passed_suites",
+                            "compatibility_failed_suites", "compatibility_not_verified"), 0)
     for sha in history[:-1]:
-        latest = latest_by_context(api.statuses(repo, sha))
+        statuses = api.statuses(repo, sha)
         for suite in target["suites"]:
-            item = latest.get(CONTEXT + suite)
-            outcome = trusted_outcome(item, targets[sha]["pin"], creator)
-            if outcome == "FAIL":
-                failures.append((sha, suite, item))
-            elif outcome == "BLOCKED":
-                blocked += 1
-            elif outcome != "PASS":
-                incomplete += 1
-    for sha, suite, item in failures:
-        print(json.dumps({"kind": "HISTORICAL_TEST_FAILURE",
-                          "repository": f"{CONFIG['owner']}/{repo}",
-                          "source_sha": sha, "suite": suite,
-                          "pin": targets[sha]["pin"],
-                          "workflow_sha": item["description"].split()[1][3:],
-                          "diagnostic_run": item["target_url"], "outcome": "FAIL"},
-                         sort_keys=True), flush=True)
-    result = ("BLOCKED" if blocked else "INCOMPLETE" if incomplete else
-              "FAIL" if failures else "PASS")
+            items = [item for item in statuses if item.get("context") == CONTEXT + suite]
+            required_pin = targets[sha]["pin"]
+            outcomes, evidence_pins = set(), set()
+            invalid = unverified = False
+            compatible = None
+            for item in items:
+                outcome, pin, evidence, gap = historical_status(api, repo, sha, suite, item, creator, public_history)
+                # Statuses are newest first; newer evidence under a different pin
+                # cannot erase the original execution or supersede this contract.
+                if pin == required_pin and compatible is None:
+                    compatible = outcome
+                invalid |= outcome == "INVALID_ATTRIBUTION"
+                unverified |= outcome == "UNVERIFIED"
+                if gap is not None:
+                    print(json.dumps({"kind": "HISTORICAL_EVIDENCE_GAP",
+                                      "repository": f"{CONFIG['owner']}/{repo}", "source_sha": sha,
+                                      "suite": suite, "pin": pin, "required_pin": required_pin,
+                                      "classification": outcome, **gap}, sort_keys=True), flush=True)
+                if evidence is not None:
+                    outcomes.add(outcome)
+                    evidence_pins.add(pin)
+                    counts[{"PASS": "trusted_pass_statuses", "FAIL": "trusted_fail_statuses",
+                            "BLOCKED": "trusted_blocked_statuses"}[outcome]] += 1
+                    print(json.dumps({"kind": "HISTORICAL_TEST_FAILURE" if outcome == "FAIL"
+                                      else "HISTORICAL_EXECUTION", **evidence,
+                                      "declared_pin": declared[sha], "required_pin": required_pin},
+                                     sort_keys=True), flush=True)
+            missing = not items or not outcomes and not invalid and not unverified
+            other_pin = bool(evidence_pins - {required_pin})
+            wrong_pin_only = other_pin and required_pin not in evidence_pins
+            compatibility = compatible if compatible in {"PASS", "FAIL"} else "COMPATIBILITY_NOT_VERIFIED"
+            blocked = compatible == "BLOCKED"
+            incomplete = invalid or unverified or missing or (compatibility == "COMPATIBILITY_NOT_VERIFIED" and not blocked)
+            for key, value in {
+                "trusted_pass_suites": "PASS" in outcomes, "failed_suites": "FAIL" in outcomes,
+                "historical_blocked_suites": "BLOCKED" in outcomes, "blocked_suites": blocked,
+                "incomplete_suites": incomplete, "invalid_attribution_suites": invalid,
+                "missing_evidence_suites": missing, "missing_status_suites": not items, "unverified_suites": unverified,
+                "other_pin_evidence_suites": other_pin, "wrong_pin_only_suites": wrong_pin_only,
+                "compatibility_passed_suites": compatibility == "PASS",
+                "compatibility_failed_suites": compatibility == "FAIL",
+                "compatibility_not_verified": compatibility == "COMPATIBILITY_NOT_VERIFIED",
+            }.items():
+                counts[key] += int(value)
+            print(json.dumps({"kind": "HISTORICAL_SUITE_EVIDENCE",
+                              "repository": f"{CONFIG['owner']}/{repo}", "source_sha": sha,
+                              "suite": suite, "declared_pin": declared[sha], "required_pin": required_pin,
+                              "execution_outcomes": sorted(outcomes), "execution_pins": sorted(evidence_pins),
+                              "compatibility": compatibility, "invalid_attribution": invalid,
+                              "missing_evidence": missing, "missing_status": not items, "unverified": unverified,
+                              "wrong_pin_only": wrong_pin_only}, sort_keys=True), flush=True)
+    result = ("BLOCKED" if counts["blocked_suites"] else "INCOMPLETE" if counts["incomplete_suites"] else
+              "FAIL" if counts["failed_suites"] else "PASS")
     print(json.dumps({"kind": "HISTORICAL_COMPATIBILITY_AUDIT",
                       "repository": f"{CONFIG['owner']}/{repo}",
                       "workflow_sha": workflow_sha, "pin": target["pin"],
                       "pins": sorted({entry["pin"] for entry in targets.values()}),
                       "outcome": result, "status": "HISTORICAL_" + result,
-                      "failed_suites": len(failures),
-                      "blocked_suites": blocked, "incomplete_suites": incomplete},
+                      "historical_revisions": len(history) - 1, **counts},
                      sort_keys=True), flush=True)
     return result
 

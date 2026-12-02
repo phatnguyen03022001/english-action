@@ -7,6 +7,7 @@ import sys
 import tempfile
 import unittest
 import urllib.error
+import zipfile
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -32,7 +33,33 @@ class FakeAPI:
     def history(self, repo, target):
         return self.hist
     def statuses(self, repo, sha):
-        return self.status_map.get(sha, [])
+        return [{"url": f"https://api.github.com/repos/{ci.CONFIG['owner']}/{repo}/statuses/{sha}",
+                 "created_at": "2026-01-01T00:00:00Z", **item}
+                for item in self.status_map.get(sha, [])]
+    def public_history(self, workflow_sha):
+        return {digit * 40 for digit in "0123456789abcdef"}
+    def workflow_config(self, workflow_sha):
+        # Existing synthetic historical gate fixtures use these original pins.
+        return {"targets": {repo: {"pin": "a" * 40, "e02_pin": "f" * 40, "suites": ["one", "two"]}
+                            for repo in ("english", "english-content")}}
+    def historical_run(self, run_id):
+        # Supply the synthetic log records corresponding to the older gate fixtures.
+        # HistoricalAttributionTests instead provide independently specified records.
+        records = []
+        for repo in ("english", "english-content"):
+            for sha in self.status_map:
+                for item in self.statuses(repo, sha):
+                    outcome, workflow, pin = item["description"].split()
+                    if outcome == "RUNNING":
+                        continue
+                    records.append({"repository": f"{ci.CONFIG['owner']}/{repo}",
+                                    "source_sha": sha, "suite": item["context"].removeprefix(ci.CONTEXT),
+                                    "workflow_sha": workflow[3:], "pin": pin[4:], "outcome": outcome,
+                                    "timestamp": item["created_at"], "attempt": 1})
+        return {"meta": {"id": int(run_id), "head_sha": "b" * 40, "head_branch": "main",
+                         "path": ".github/workflows/central-private-ci.yml", "event": "schedule",
+                         "status": "completed", "run_attempt": 1},
+                "records": records, "unavailable_attempts": []}
     def status(self, repo, sha, suite, outcome, pin):
         self.results.append((repo, sha, suite, outcome, pin))
         state = {"PASS": "success", "FAIL": "failure",
@@ -638,6 +665,20 @@ class PolicyGateTests(unittest.TestCase):
         self.assertIn('"failed_suites": 1', output.getvalue())
         self.assertNotIn("CURRENT_HEAD_PASS", output.getvalue())
 
+    def test_historical_main_advancement_blocks_without_writes_or_regressions(self):
+        self.env["CI_MODE"] = "historical"
+        original = self.api.statuses
+        def advancing(repo, sha):
+            self.api.current_head = "f" * 40
+            return original(repo, sha)
+        with patch.object(self.api, "statuses", side_effect=advancing), \
+                patch.object(ci, "verify") as verify, contextlib.redirect_stdout(io.StringIO()) as logs:
+            self.assertEqual(self.execute(no_work=False), 1)
+        verify.assert_not_called()
+        self.assertEqual(self.api.results, [])
+        self.assertIn("main advanced during verification", logs.getvalue())
+        self.assertIn("HISTORICAL_BLOCKED", logs.getvalue())
+
     def test_current_missing_or_untrusted_evidence_executes_only_missing_suites(self):
         for evidence in ([], [status("one", pin="f" * 40)],
                          [status("one", workflow="f" * 40)],
@@ -744,6 +785,259 @@ class PolicyGateTests(unittest.TestCase):
         with patch.object(ci, "verify", return_value="PASS"), \
                 patch.object(self.api, "status", side_effect=ci.Blocked("denied")):
             self.assertEqual(self.execute(no_work=False), 1)
+
+
+class HistoricalAttributionTests(unittest.TestCase):
+    def setUp(self):
+        self.repo = "english-content"
+        self.source = "1" * 40
+        self.head = "2" * 40
+        self.old_pin = "a" * 40
+        self.required_pin = "b" * 40
+        self.workflow = "c" * 40
+        self.history = [self.source, self.head]
+        self.target = {"baseline": self.source, "pin": self.required_pin,
+                       "suites": ["one"]}
+        self.api = FakeAPI()
+        self.api.hist = self.history
+        self.runs = {}
+        self.api.historical_run = self.runs.get
+        self.api.public_history = lambda sha: {self.old_pin, self.required_pin, self.workflow}
+        self.api.workflow_config = lambda sha: {"targets": {self.repo: {
+            "pin": self.old_pin, "e02_pin": self.required_pin, "suites": ["one"]}}}
+
+    def item(self, run, pin, state="success", **overrides):
+        item = status("one", state, pin, workflow=self.workflow,
+                      url=f"https://github.com/{ci.CONFIG['owner']}/english-action/actions/runs/{run}")
+        item.update(url=f"https://api.github.com/repos/{ci.CONFIG['owner']}/{self.repo}/statuses/{self.source}",
+                    created_at="2026-01-01T00:00:00Z")
+        item.update(overrides)
+        return item
+
+    def evidence(self, run, pin, outcome="PASS", **overrides):
+        record = {"repository": f"{ci.CONFIG['owner']}/{self.repo}",
+                  "source_sha": self.source, "workflow_sha": self.workflow,
+                  "pin": pin, "suite": "one", "outcome": outcome,
+                  "timestamp": "2026-01-01T00:00:01.000Z", "attempt": 1}
+        record.update(overrides)
+        self.runs[str(run)] = {"meta": {"id": int(run), "head_sha": self.workflow,
+            "path": ".github/workflows/central-private-ci.yml", "head_branch": "main",
+            "event": "workflow_dispatch", "status": "completed", "run_attempt": 1,
+            "repository": {"full_name": f"{ci.CONFIG['owner']}/english-action"},
+            "head_repository": {"full_name": f"{ci.CONFIG['owner']}/english-action"}},
+            "records": [record], "unavailable_attempts": []}
+
+    def audit(self, items):
+        self.api.status_map[self.source] = items
+        with contextlib.redirect_stdout(io.StringIO()) as output:
+            result = ci.historical_audit(self.api, self.repo, self.target,
+                                         self.history, "ci[bot]", self.workflow)
+        records = [json.loads(line) for line in output.getvalue().splitlines()]
+        return result, records[-1], records[:-1]
+
+    def test_old_pass_is_history_not_newer_compatibility(self):
+        self.evidence(101, self.old_pin)
+        result, summary, details = self.audit([self.item(101, self.old_pin)])
+        self.assertEqual(result, "INCOMPLETE")
+        self.assertEqual(summary.get("trusted_pass_suites"), 1)
+        self.assertEqual(summary.get("compatibility_not_verified"), 1)
+        self.assertEqual(summary.get("missing_evidence_suites"), 0)
+        self.assertEqual(summary.get("invalid_attribution_suites"), 0)
+        self.assertTrue(any(row.get("pin") == self.old_pin and row.get("outcome") == "PASS"
+                            for row in details))
+
+    def test_newer_pass_does_not_erase_older_confirmed_fail(self):
+        self.evidence(101, self.old_pin, "FAIL")
+        self.evidence(102, self.required_pin)
+        result, summary, details = self.audit([self.item(102, self.required_pin),
+                                              self.item(101, self.old_pin, "failure")])
+        self.assertEqual(result, "FAIL")
+        self.assertEqual(summary.get("failed_suites"), 1)
+        self.assertEqual(summary.get("compatibility_passed_suites"), 1)
+        self.assertTrue(any(row.get("pin") == self.old_pin and row.get("outcome") == "FAIL"
+                            for row in details))
+
+    def test_plausible_description_without_matching_execution_never_passes(self):
+        self.evidence(101, self.required_pin, source_sha=self.head)
+        result, summary, _ = self.audit([self.item(101, self.required_pin)])
+        self.assertNotEqual(result, "PASS")
+        self.assertEqual(summary.get("invalid_attribution_suites"), 1)
+
+    def test_wrong_pin_and_missing_status_are_distinct(self):
+        self.evidence(101, self.old_pin)
+        _, wrong, _ = self.audit([self.item(101, self.old_pin)])
+        _, missing, _ = self.audit([])
+        self.assertEqual(wrong.get("other_pin_evidence_suites"), 1)
+        self.assertEqual(missing.get("missing_evidence_suites"), 1)
+        self.assertEqual(missing.get("other_pin_evidence_suites"), 0)
+
+    def test_verified_original_pin_pass_and_fail_remain_distinct(self):
+        self.evidence(101, self.required_pin)
+        result, summary, _ = self.audit([self.item(101, self.required_pin)])
+        self.assertEqual(result, "PASS")
+        self.assertEqual(summary["trusted_pass_suites"], 1)
+        self.evidence(102, self.required_pin, "FAIL")
+        result, summary, _ = self.audit([self.item(102, self.required_pin, "failure")])
+        self.assertEqual(result, "FAIL")
+        self.assertEqual(summary["failed_suites"], 1)
+
+    def test_adjacent_declared_pin_boundaries_are_independent_of_compatibility(self):
+        adjacent = "3" * 40
+        self.history.insert(1, adjacent)
+        self.target["historical_pins"] = [[self.source, self.old_pin], [adjacent, self.required_pin]]
+        mapping = ci.historical_declared_pins(self.target, self.history,
+                                               self.api.public_history(self.workflow))
+        self.assertEqual(mapping, {self.source: self.old_pin, adjacent: self.required_pin,
+                                   self.head: self.required_pin})
+        self.assertEqual(ci.revision_targets(self.target, self.history)[self.source]["pin"],
+                         self.required_pin)
+        self.evidence(101, self.old_pin)
+        _, _, details = self.audit([self.item(101, self.old_pin)])
+        evidence = next(row for row in details if row.get("kind") == "HISTORICAL_EXECUTION")
+        self.assertEqual(evidence["declared_pin"], self.old_pin)
+        self.assertEqual(evidence["required_pin"], self.required_pin)
+
+    def test_missing_out_of_order_or_unknown_declared_pin_fails_closed(self):
+        for pairs in ([[self.source, self.old_pin], ["4" * 40, self.required_pin]],
+                      [[self.head, self.old_pin], [self.source, self.required_pin]],
+                      [[self.source, "4" * 40], [self.head, self.required_pin]],
+                      [[self.source, self.old_pin], [self.source, self.required_pin]]):
+            with self.subTest(pairs=pairs):
+                self.target["historical_pins"] = pairs
+                with self.assertRaises(ci.Blocked):
+                    self.audit([])
+
+    def test_f01_schema_boundary_must_precede_or_equal_declared_adoption(self):
+        self.target["historical_pins"] = [[self.source, self.required_pin]]
+        for f01_from in ("4" * 40, self.head):
+            with self.subTest(f01_from=f01_from):
+                self.target["f01_from"] = f01_from
+                with self.assertRaises(ci.Blocked):
+                    self.audit([])
+
+    def test_status_integrity_and_source_attribution_are_fail_closed(self):
+        self.evidence(101, self.required_pin)
+        defects = ({"url": "https://api.github.com/repos/other/repo/statuses/" + self.source},
+                   {"creator": {"login": "foreign"}},
+                   {"description": "private-text-do-not-print"},
+                   {"state": "failure"}, {"target_url": "https://example.org/run/101"},
+                   {"created_at": "2026-01-01T01:00:00Z"},
+                   {"description": 42})
+        for defect in defects:
+            with self.subTest(defect=defect):
+                result, summary, details = self.audit([self.item(101, self.required_pin, **defect)])
+                self.assertNotEqual(result, "PASS")
+                self.assertEqual(summary["invalid_attribution_suites"], 1)
+                self.assertEqual(summary["trusted_pass_suites"], 0)
+                self.assertNotIn("private-text-do-not-print", json.dumps(details))
+
+    def test_run_identity_and_original_config_are_verified(self):
+        self.evidence(101, self.required_pin)
+        item = self.item(101, self.required_pin)
+        for field, wrong in (("head_sha", "d" * 40), ("head_branch", "other"),
+                             ("path", ".github/workflows/untrusted.yml"),
+                             ("event", "pull_request"), ("id", 102)):
+            with self.subTest(field=field):
+                with patch.dict(self.runs["101"]["meta"], {field: wrong}):
+                    result, summary, _ = self.audit([item])
+                self.assertNotEqual(result, "PASS")
+                self.assertEqual(summary["invalid_attribution_suites"], 1)
+        for config in ({"targets": {self.repo: {"pin": self.old_pin, "suites": ["one"]}}},
+                       {"targets": {self.repo: {"pin": self.required_pin, "suites": ["other"]}}}):
+            with self.subTest(config=config), patch.object(self.api, "workflow_config", return_value=config):
+                result, summary, _ = self.audit([item])
+                self.assertNotEqual(result, "PASS")
+                self.assertEqual(summary["invalid_attribution_suites"], 1)
+
+    def test_unverified_run_and_unknown_engine_are_not_missing_status(self):
+        item = self.item(101, self.required_pin)
+        result, summary, details = self.audit([item])
+        self.assertEqual(result, "INCOMPLETE")
+        self.assertEqual(summary["unverified_suites"], 1)
+        self.assertEqual(summary["missing_evidence_suites"], 0)
+        self.evidence(102, "4" * 40)
+        _, summary, _ = self.audit([self.item(102, "4" * 40)])
+        self.assertEqual(summary["invalid_attribution_suites"], 1)
+        self.assertEqual(summary["trusted_pass_suites"], 0)
+        self.evidence(103, self.required_pin, source_sha=self.head)
+        self.runs["103"]["unavailable_attempts"] = [1]
+        _, summary, _ = self.audit([self.item(103, self.required_pin)])
+        self.assertEqual(summary["unverified_suites"], 1)
+
+    def test_wrong_pin_execution_does_not_supersede_required_pin_pass(self):
+        self.evidence(101, self.required_pin)
+        self.evidence(102, self.old_pin)
+        result, summary, _ = self.audit([self.item(102, self.old_pin), self.item(101, self.required_pin)])
+        self.assertEqual(result, "PASS")
+        self.assertEqual(summary["trusted_pass_statuses"], 2)
+        self.assertEqual(summary["compatibility_passed_suites"], 1)
+        self.assertEqual(summary["wrong_pin_only_suites"], 0)
+
+    def test_invalid_or_pending_newer_status_preserves_history_but_not_readiness(self):
+        self.evidence(101, self.required_pin)
+        self.evidence(102, self.required_pin, source_sha=self.head)
+        for newer in (self.item(102, self.required_pin), self.item(102, self.required_pin, "pending")):
+            with self.subTest(state=newer["state"]):
+                result, summary, _ = self.audit([newer, self.item(101, self.required_pin)])
+                self.assertNotEqual(result, "PASS")
+                self.assertEqual(summary["trusted_pass_suites"], 1)
+                self.assertEqual(summary["compatibility_not_verified"], 1)
+
+    def test_missing_status_and_pending_are_reported_separately(self):
+        _, missing, _ = self.audit([])
+        self.assertEqual(missing.get("missing_status_suites"), 1)
+        self.evidence(101, self.required_pin)
+        _, pending, _ = self.audit([self.item(101, self.required_pin, "pending")])
+        self.assertEqual(pending.get("missing_status_suites"), 0)
+        self.assertEqual(pending["missing_evidence_suites"], 1)
+
+    def test_invalid_attribution_reports_redacted_reason(self):
+        self.evidence(101, self.required_pin, source_sha=self.head)
+        _, _, details = self.audit([self.item(101, self.required_pin)])
+        self.assertTrue(any(row.get("kind") == "HISTORICAL_EVIDENCE_GAP" and
+                            row.get("reason") == "EXECUTION_RECORD_MISMATCH" for row in details))
+
+    def test_log_parser_ignores_other_jobs_and_private_output(self):
+        self.evidence(101, self.required_pin)
+        record = self.runs["101"]["records"][0]
+        line = record["timestamp"] + " " + json.dumps({**record, "private": "never-print"})
+        data = io.BytesIO()
+        with zipfile.ZipFile(data, "w") as archive:
+            archive.writestr("0_verify-private-revisions.txt", line + "\nprivate-text-do-not-print")
+            archive.writestr("1_untrusted-job.txt", line)
+            archive.writestr("verify-private-revisions/system.txt", line)
+        records = ci.historical_log_records(data.getvalue(), 2)
+        self.assertEqual(len(records), 1)
+        self.assertEqual(records[0]["attempt"], 2)
+        self.assertNotIn("never-print", json.dumps(records))
+        with self.assertRaises(ci.Blocked):
+            ci.historical_log_records(b"not a zip", 1)
+
+    def test_missing_central_job_log_is_unavailable_not_false_execution_proof(self):
+        data = io.BytesIO()
+        with zipfile.ZipFile(data, "w") as archive:
+            archive.writestr("0_untrusted-verify-private-revisions.txt", "untrusted")
+        with self.assertRaises(ci.Blocked):
+            ci.historical_log_records(data.getvalue(), 1)
+
+    def test_signed_log_redirect_never_forwards_token(self):
+        original = ci.urllib.request.Request("https://api.github.com/logs",
+                                             headers={"Authorization": "Bearer private"})
+        redirected = ci.LogRedirect().redirect_request(original, None, 302, "", {},
+                                                        "https://example.org/signed-log")
+        self.assertFalse(redirected.has_header("Authorization"))
+        with self.assertRaises(ci.Blocked):
+            ci.LogRedirect().redirect_request(original, None, 302, "", {}, "http://example.org/log")
+
+    def test_run_evidence_is_cached_across_suites_and_retains_attempts(self):
+        api = ci.GitHub("redacted")
+        with patch.object(api, "request", return_value={"run_attempt": 2}) as request, \
+                patch.object(api, "run_logs", side_effect=[b"log1", b"log2"]) as logs, \
+                patch.object(ci, "historical_log_records", side_effect=[[{"attempt": 1}], [{"attempt": 2}]]):
+            self.assertEqual(api.historical_run("101")["records"], [{"attempt": 1}, {"attempt": 2}])
+            self.assertEqual(api.historical_run("101")["records"], [{"attempt": 1}, {"attempt": 2}])
+        self.assertEqual(request.call_count, 1)
+        self.assertEqual(logs.call_count, 2)
 
 
 class HistoryTests(unittest.TestCase):
