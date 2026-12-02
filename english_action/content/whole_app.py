@@ -201,6 +201,7 @@ def _diagnostic(status: str, code: str, entity: str, path: str) -> dict:
         "BLUEPRINT_GROUP_RULE_UNRESOLVED": "machine-verifiable scoped composition rule",
         "MEDIA_NOT_GENERATED": "authorized generated asset and output QA",
         "MEDIA_SOURCE_UNVERIFIED": "exact supported source content and provenance",
+        "STRUCTURED_SOURCE_UNVERIFIED": "schema-valid exact canonical source content",
         "MEDIA_TRANSCRIPT_UNVERIFIED": "unambiguous speaker labels",
         "POLICY_UNVERIFIED": "authoritative applicable policy",
     }.get(code, "")
@@ -220,9 +221,9 @@ class _Validation:
         self.external = external
         self.schemas = schemas
         # Media preparation records have no persisted ID. Batch-local graph nodes
-        # let source/owner invalidation reach audio uses without inventing one.
-        self.audio_keys = {id(r): ("audio_source", n) for n, r in enumerate(records)
-                           if r["kind"] == "audio_source"}
+        # let source/owner invalidation reach media uses without inventing one.
+        self.media_keys = {id(r): (r["kind"], n) for n, r in enumerate(records)
+                           if r["kind"] in ("audio_source", "image_source")}
         self.index: dict[tuple, dict] = {}
         self.by_id: dict[str, set[tuple]] = defaultdict(set)
         self.parents: dict[tuple, set[tuple]] = defaultdict(set)
@@ -240,11 +241,12 @@ class _Validation:
         self.foundation_authorities = index_foundation_authorities(trusted_foundation_authorities)
         self.exam_authorities = index_exam_authorities(trusted_exam_authorities)
         self.external_keys = {_key(record) for record in external}
+        self.checked_core_sources: dict[tuple, bool] = {}
         self.evidence = trusted_evidence
         self.eligibility = require_eligibility
 
     def record_key(self, record: dict) -> tuple | None:
-        return _key(record) or self.audio_keys.get(id(record))
+        return _key(record) or self.media_keys.get(id(record))
 
     def add(self, code: str, record: dict, path: str, *, blocked: bool = False) -> None:
         if len(self.issues) >= self.limit:
@@ -269,9 +271,33 @@ class _Validation:
                 self.index[key] = record
                 if len(key) > 1 and isinstance(key[1], str):
                     self.by_id[key[1]].add(key)
-        # Batch-local audio nodes are dependencies, not canonical identities.
-        self.index.update((self.audio_keys[id(r)], r) for r in self.records
-                          if id(r) in self.audio_keys)
+        # Batch-local media nodes are dependencies, not canonical identities.
+        self.index.update((self.media_keys[id(r)], r) for r in self.records
+                          if id(r) in self.media_keys)
+
+    def check_external_core_source(self, key: tuple, target: dict) -> bool:
+        """Validate the structured facts of consumed canonical owners once.
+
+        Other canonical domains retain their existing trust boundary. In
+        particular, F01 owns the non-structured embedded binding checks.
+        """
+        if key in self.checked_core_sources:
+            return self.checked_core_sources[key]
+        from .whole_app_semantics import check_core_structured, core_structured_contents
+        if key[0] != "stimulus" and not any(core_structured_contents(target)):
+            return True
+        try:
+            errors = self.schemas.errors(target)
+        except Exception:
+            errors = [None]
+        valid = not errors
+        self.checked_core_sources[key] = valid
+        if not valid:
+            self.add("STRUCTURED_SOURCE_UNVERIFIED", target,
+                     "content" if key[0] == "stimulus" else "sources", blocked=True)
+        else:
+            check_core_structured(target, self)
+        return valid
 
     def link(self, owner: dict, reference: dict, path: str, *, record_edge: bool = True,
              cycle_edge: bool = False) -> dict | None:
@@ -294,6 +320,9 @@ class _Validation:
                 self.add("REFERENCE_TYPE", owner, path)
             else:
                 self.add("REFERENCE_MISSING", owner, path)
+            return None
+        if (key in self.external_keys and target_kind in ("stimulus", "foundation_item", "exam_item")
+                and not self.check_external_core_source(key, target)):
             return None
         if target.get("lifecycle", {}).get("state") in ("withdrawn", "superseded") or (
                 target.get("lifecycleStatus") in ("retired", "withdrawn")):
@@ -343,19 +372,15 @@ class _Validation:
                     self.add("ASSESSMENT_RESPONSE_MISMATCH", record, "response")
         elif kind == "audio_source":
             from .whole_app_semantics import check_audio_source
-            source = self.resolve_audio_source(record)
+            source = self.resolve_media_source(record)
             if source is not None:
                 check_audio_source(record, source["content"], self)
         elif kind == "image_source":
-            binding = record["sourceBinding"]
-            source = (self.link(record, binding["ref"], "sourceBinding/ref", record_edge=False)
-                      if binding["binding"] == "shared" else binding)
-            content = (source.get("content") if source else None)
-            if content and content.get("kind") in ("chart_facts", "table", "scene"):
-                if record.get("sourceFacts") != content:
-                    self.add("MEDIA_SOURCE_MISMATCH", record, "sourceBinding")
+            source = self.resolve_media_source(record)
+            if source is not None and record["sourceFacts"] != source["content"]:
+                self.add("MEDIA_SOURCE_MISMATCH", record, "sourceBinding")
 
-    def resolve_audio_source(self, record: dict) -> dict | None:
+    def resolve_media_source(self, record: dict) -> dict | None:
         """Resolve exact source facts and provenance, not just a binding declaration."""
         binding = record["sourceBinding"]
         shared = binding["binding"] == "shared"

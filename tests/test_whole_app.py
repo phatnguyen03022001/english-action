@@ -363,6 +363,48 @@ class WholeAppTest(unittest.TestCase):
         self.assertIn("INPUT_LIMIT", codes(self.check([stimulus(), item(), answer()], limit=0)))
         self.assertIn("INPUT_LIMIT", codes(self.check([stimulus()] * 10001)))
 
+    def test_structured_chart_validates_every_series_without_image(self):
+        source = stimulus()
+        source["content"] = {"kind": "chart_facts", "categories": ["A", "B"],
+                             "series": [{"label": "first", "values": [1, 2]},
+                                        {"label": "second", "values": [3, 4]}]}
+        self.assertEqual(self.check([source])["status"], "PASS")
+        source["content"]["series"][1]["values"].pop()
+        result = self.check([source])
+        self.assertEqual(result["status"], "FAIL")
+        self.assertIn("STRUCTURED_CHART_SHAPE", codes(result))
+
+    def test_structured_table_preserves_sparse_rows_and_rejects_ambiguous_keys(self):
+        source = stimulus()
+        source["content"] = {"kind": "table",
+                             "columns": [{"key": "a"}, {"key": "b"}],
+                             "rows": [{"cells": [{"columnKey": "b", "value": 1}]}]}
+        self.assertEqual(self.check([source])["status"], "PASS")
+        for field, change, code in (
+            ("columns", {"key": "b"}, "STRUCTURED_TABLE_COLUMN_DUPLICATE"),
+            ("cells", {"columnKey": "missing", "value": 1}, "STRUCTURED_TABLE_COLUMN_MISSING"),
+            ("cells", {"columnKey": "b", "value": "again"}, "STRUCTURED_TABLE_CELL_DUPLICATE"),
+        ):
+            with self.subTest(code=code):
+                invalid = deepcopy(source)
+                facts = invalid["content"]
+                (facts["columns"] if field == "columns" else facts["rows"][0]["cells"]).append(change)
+                result = self.check([invalid])
+                self.assertEqual(result["status"], "FAIL")
+                self.assertIn(code, codes(result))
+
+    def test_invalid_canonical_structured_source_invalidates_actual_consumers_once(self):
+        source = stimulus()
+        source["content"] = {"kind": "chart_facts", "categories": ["A", "B"],
+                             "series": [{"label": "series", "values": [1]}]}
+        unrelated = stimulus()
+        unrelated["id"] = "st_unrelated"
+        result = self.check([item(), answer(), unrelated], canonical_records=(source,))
+        self.assertEqual(result["status"], "FAIL")
+        self.assertEqual(set(result["affected"]), {"st_test", "itm_test", "ast_test"})
+        self.assertEqual(sum(d["code"] == "STRUCTURED_CHART_SHAPE"
+                             for d in result["diagnostics"]), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

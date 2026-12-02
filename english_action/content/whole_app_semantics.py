@@ -188,6 +188,54 @@ def _audio_check(record, state) -> None:
             state.add("MEDIA_PAUSE_INVALID", record, "pauses")
 
 
+def core_structured_contents(record):
+    """Yield only structured Core payloads, never unrelated canonical facts."""
+    if record["kind"] == "stimulus":
+        content = record.get("content")
+        if isinstance(content, dict) and content.get("kind") in ("chart_facts", "table"):
+            yield content, "content"
+    elif record["kind"] in ("foundation_item", "exam_item"):
+        sources = record.get("sources")
+        if isinstance(sources, list):
+            for n, source in enumerate(sources):
+                if isinstance(source, dict) and source.get("binding") == "embedded":
+                    content = source.get("content")
+                    if isinstance(content, dict) and content.get("kind") in ("chart_facts", "table"):
+                        yield content, f"sources/{n}/content"
+
+
+def _structured_check(record, state, facts, path) -> None:
+    """Check identities and cardinality without inventing or changing source facts."""
+    if facts["kind"] == "chart_facts":
+        count = len(facts["categories"])
+        code = "MEDIA_CHART_SHAPE" if record["kind"] == "image_source" else "STRUCTURED_CHART_SHAPE"
+        for n, series in enumerate(facts["series"]):
+            if len(series["values"]) != count:
+                state.add(code, record, f"{path}/series/{n}/values")
+    elif facts["kind"] == "table":
+        columns = set()
+        for n, column in enumerate(facts["columns"]):
+            key = column["key"]
+            if key in columns:
+                state.add("STRUCTURED_TABLE_COLUMN_DUPLICATE", record, f"{path}/columns/{n}/key")
+            columns.add(key)
+        for n, row in enumerate(facts["rows"]):
+            assigned = set()
+            for m, cell in enumerate(row["cells"]):
+                key = cell["columnKey"]
+                cell_path = f"{path}/rows/{n}/cells/{m}/columnKey"
+                if key not in columns:
+                    state.add("STRUCTURED_TABLE_COLUMN_MISSING", record, cell_path)
+                if key in assigned:
+                    state.add("STRUCTURED_TABLE_CELL_DUPLICATE", record, cell_path)
+                assigned.add(key)
+
+
+def check_core_structured(record, state) -> None:
+    for facts, path in core_structured_contents(record):
+        _structured_check(record, state, facts, path)
+
+
 def _image_check(record, state) -> None:
     facts = record["sourceFacts"]
     objects = {obj["key"] for obj in record["requiredObjects"]}
@@ -200,10 +248,9 @@ def _image_check(record, state) -> None:
     for region in record.get("answerRegions", ()):
         if region["key"] not in objects and region["key"] not in known_labels:
             state.add("MEDIA_ANSWER_REGION_MISSING", record, "answerRegions")
+    _structured_check(record, state, facts, "sourceFacts")
     if facts["kind"] == "chart_facts":
         values = [v for series in facts["series"] for v in series["values"]]
-        if any(len(series["values"]) != len(facts["categories"]) for series in facts["series"]):
-            state.add("MEDIA_CHART_SHAPE", record, "sourceFacts/series")
         for scale in record.get("scaleConstraints", ()):
             if scale["minimum"] >= scale["maximum"]:
                 state.add("MEDIA_CHART_SCALE", record, "scaleConstraints")
@@ -238,4 +285,5 @@ def validate_semantics(record, state) -> None:
     elif kind == "image_source":
         _image_check(record, state)
     if kind in ("stimulus", "foundation_item", "exam_item"):
+        check_core_structured(record, state)
         _lifecycle_check(record, state)
