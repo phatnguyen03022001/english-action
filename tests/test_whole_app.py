@@ -231,12 +231,22 @@ class WholeAppTest(unittest.TestCase):
                  "reviewedText": "Hello.", "transcript": "Hello.",
                  "turns": [{"position": 1, "speakerKey": "A", "text": "Hello."}],
                  "speakers": [{"key": "A"}], "assetState": "not_generated"}
-        result = self.check([stimulus(), media], require_eligibility=True)
+        source = stimulus()
+        source.update(content={"kind": "text", "text": "Hello."},
+                      provenance={"sourceRef": "synthetic:audio", "evidenceRefs": [],
+                                  "rightsEvidenceRefs": []})
+        self.assertEqual(self.check([source, media])["status"], "PASS")
+        result = self.check([source, media], require_eligibility=True)
         self.assertEqual(result["status"], "BLOCKED")
         self.assertIn("MEDIA_NOT_GENERATED", codes(result))
         invalid = deepcopy(media)
         invalid["turns"][0]["speakerKey"] = "Z"
-        self.assertIn("MEDIA_SPEAKER_MISSING", codes(self.check([stimulus(), invalid])))
+        self.assertIn("MEDIA_SPEAKER_MISSING", codes(self.check([source, invalid])))
+        invalid = deepcopy(media)
+        invalid["transcript"] = "Extra. Hello."
+        self.assertIn("MEDIA_TRANSCRIPT_MISMATCH", codes(self.check([source, invalid])))
+        source["content"]["text"] = "Different."
+        self.assertIn("MEDIA_SOURCE_MISMATCH", codes(self.check([source, media])))
 
     def test_evidence_unavailable_is_blocked_and_never_pass(self):
         result = self.check([stimulus(), item(), answer()], require_eligibility=True)

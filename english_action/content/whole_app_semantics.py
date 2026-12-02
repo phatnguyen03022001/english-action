@@ -131,6 +131,34 @@ def _exam_check(record, state) -> None:
             state.add("FORM_SCORING_UNVERIFIED", record, "claim", blocked=True)
 
 
+def _speech_text(text: str) -> str:
+    """Collapse whitespace only; preserve words, case and punctuation."""
+    return " ".join(text.split())
+
+
+def _ordered_speech(record):
+    return [(t["speakerKey"], _speech_text(t["text"]))
+            for t in sorted(record["turns"], key=lambda t: t["position"])]
+
+
+def check_audio_source(record, content, state) -> None:
+    """Compare complete speech against the exact shared or embedded source."""
+    actual = _ordered_speech(record)
+    kind = content.get("kind")
+    if kind == "transcript":
+        expected = [(t["speakerKey"], _speech_text(t["text"])) for t in content["turns"]]
+        if actual != expected:
+            state.add("MEDIA_SOURCE_MISMATCH", record, "sourceBinding")
+    elif kind == "text":
+        if _speech_text(content["text"]) != " ".join(text for _, text in actual):
+            state.add("MEDIA_SOURCE_MISMATCH", record, "sourceBinding")
+        elif len({speaker for speaker, _ in actual}) != 1:
+            # Unstructured source text cannot establish multiple speaker assignments.
+            state.add("MEDIA_SOURCE_UNVERIFIED", record, "sourceBinding", blocked=True)
+    else:
+        state.add("MEDIA_SOURCE_UNVERIFIED", record, "sourceBinding", blocked=True)
+
+
 def _audio_check(record, state) -> None:
     turns = record["turns"]
     speakers = {s["key"] for s in record["speakers"]}
@@ -140,18 +168,20 @@ def _audio_check(record, state) -> None:
     for turn in turns:
         if turn["speakerKey"] not in speakers:
             state.add("MEDIA_SPEAKER_MISSING", record, "turns")
-    normalized = " ".join(record.get("reviewedText", "").split())
-    expected = " ".join(" ".join(t["text"].split()) for t in sorted(turns, key=lambda x: x["position"]))
-    if expected != normalized:
+    ordered = _ordered_speech(record)
+    expected = " ".join(text for _, text in ordered)
+    if expected != _speech_text(record["reviewedText"]):
         state.add("MEDIA_REVIEWED_TEXT_MISMATCH", record, "reviewedText")
-    transcript = record["transcript"]
-    offset = 0
-    for turn in sorted(turns, key=lambda x: x["position"]):
-        found = transcript.find(turn["text"], offset)
-        if found < 0:
+    transcript = _speech_text(record["transcript"])
+    used = {speaker for speaker, _ in ordered}
+    # Plain transcripts are unambiguous only for a single speaking identity.
+    # Otherwise require every turn's exact speaker key, colon, space, and text.
+    # Whitespace normalization must not alias distinct labels.
+    if len(used) != 1 or transcript != expected:
+        if any(":" in key or key != _speech_text(key) for key in used):
+            state.add("MEDIA_TRANSCRIPT_UNVERIFIED", record, "transcript", blocked=True)
+        elif transcript != " ".join(f"{speaker}: {text}" for speaker, text in ordered):
             state.add("MEDIA_TRANSCRIPT_MISMATCH", record, "transcript")
-            break
-        offset = found + len(turn["text"])
     positions = {t["position"] for t in turns}
     for pause in record.get("pauses", ()):
         if pause["afterTurn"] not in positions:

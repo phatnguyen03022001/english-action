@@ -200,6 +200,8 @@ def _diagnostic(status: str, code: str, entity: str, path: str) -> dict:
         "BLUEPRINT_POLICY_UNVERIFIED": "independently verified exact-version Blueprint",
         "BLUEPRINT_GROUP_RULE_UNRESOLVED": "machine-verifiable scoped composition rule",
         "MEDIA_NOT_GENERATED": "authorized generated asset and output QA",
+        "MEDIA_SOURCE_UNVERIFIED": "exact supported source content and provenance",
+        "MEDIA_TRANSCRIPT_UNVERIFIED": "unambiguous speaker labels",
         "POLICY_UNVERIFIED": "authoritative applicable policy",
     }.get(code, "")
     return {"status": status, "stage": stages.get(prefix, "semantic"),
@@ -213,9 +215,14 @@ class _Validation:
                  trusted_product_refs: set[tuple], trusted_evidence: set[str],
                  trusted_foundation_authorities: tuple[FoundationAuthority, ...],
                  trusted_exam_authorities: tuple[ExamProfileAuthority, ...],
-                 limit: int, require_eligibility: bool) -> None:
+                 limit: int, require_eligibility: bool, schemas: WholeAppSchemas) -> None:
         self.records = records
         self.external = external
+        self.schemas = schemas
+        # Media preparation records have no persisted ID. Batch-local graph nodes
+        # let source/owner invalidation reach audio uses without inventing one.
+        self.audio_keys = {id(r): ("audio_source", n) for n, r in enumerate(records)
+                           if r["kind"] == "audio_source"}
         self.index: dict[tuple, dict] = {}
         self.by_id: dict[str, set[tuple]] = defaultdict(set)
         self.parents: dict[tuple, set[tuple]] = defaultdict(set)
@@ -236,6 +243,9 @@ class _Validation:
         self.evidence = trusted_evidence
         self.eligibility = require_eligibility
 
+    def record_key(self, record: dict) -> tuple | None:
+        return _key(record) or self.audio_keys.get(id(record))
+
     def add(self, code: str, record: dict, path: str, *, blocked: bool = False) -> None:
         if len(self.issues) >= self.limit:
             self.dropped += 1
@@ -244,7 +254,7 @@ class _Validation:
                                         code, _label(record), path))
         if not blocked:
             self.affected.add(_label(record))
-            key = _key(record)
+            key = self.record_key(record)
             if key is not None:
                 self.affected_keys.add(key)
 
@@ -259,6 +269,9 @@ class _Validation:
                 self.index[key] = record
                 if len(key) > 1 and isinstance(key[1], str):
                     self.by_id[key[1]].add(key)
+        # Batch-local audio nodes are dependencies, not canonical identities.
+        self.index.update((self.audio_keys[id(r)], r) for r in self.records
+                          if id(r) in self.audio_keys)
 
     def link(self, owner: dict, reference: dict, path: str, *, record_edge: bool = True,
              cycle_edge: bool = False) -> dict | None:
@@ -286,7 +299,7 @@ class _Validation:
                 target.get("lifecycleStatus") in ("retired", "withdrawn")):
             self.add("DEPENDENCY_WITHDRAWN", owner, path)
         if record_edge:
-            parent = _key(owner)
+            parent = self.record_key(owner)
             if parent is not None:
                 self.parents[key].add(parent)
                 if cycle_edge:
@@ -328,19 +341,57 @@ class _Validation:
                     self.add("ASSESSMENT_ITEM_BINDING", record, "itemRef")
                 if not _response_matches(answer.get("response", {}), record.get("response", {})):
                     self.add("ASSESSMENT_RESPONSE_MISMATCH", record, "response")
-        elif kind in ("audio_source", "image_source"):
+        elif kind == "audio_source":
+            from .whole_app_semantics import check_audio_source
+            source = self.resolve_audio_source(record)
+            if source is not None:
+                check_audio_source(record, source["content"], self)
+        elif kind == "image_source":
             binding = record["sourceBinding"]
             source = (self.link(record, binding["ref"], "sourceBinding/ref", record_edge=False)
                       if binding["binding"] == "shared" else binding)
             content = (source.get("content") if source else None)
-            if content and kind == "audio_source" and content.get("kind") == "transcript":
-                expected = [(t["speakerKey"], t["text"]) for t in content["turns"]]
-                actual = [(t["speakerKey"], t["text"]) for t in record["turns"]]
-                if expected != actual:
-                    self.add("MEDIA_SOURCE_MISMATCH", record, "sourceBinding")
-            if content and kind == "image_source" and content.get("kind") in ("chart_facts", "table", "scene"):
+            if content and content.get("kind") in ("chart_facts", "table", "scene"):
                 if record.get("sourceFacts") != content:
                     self.add("MEDIA_SOURCE_MISMATCH", record, "sourceBinding")
+
+    def resolve_audio_source(self, record: dict) -> dict | None:
+        """Resolve exact source facts and provenance, not just a binding declaration."""
+        binding = record["sourceBinding"]
+        shared = binding["binding"] == "shared"
+        field = "ref" if shared else "itemRef"
+        reference = binding[field]
+        key = (reference["targetKind"], reference["id"], reference["revision"])
+        # External canonical inputs are caller-verified but may be incomplete.
+        # Check shape before link reads their lifecycle; keep link's established
+        # missing/type/revision diagnostics and dependency handling.
+        if key in self.external_keys:
+            try:
+                errors = self.schemas.errors(self.index[key])
+            except Exception:
+                errors = [None]
+            if errors:
+                self.add("MEDIA_SOURCE_UNVERIFIED", record, "sourceBinding", blocked=True)
+                return None
+        owner = self.link(record, reference, f"sourceBinding/{field}")
+        if owner is None:
+            return None
+        if shared:
+            source = owner
+        else:
+            sources = owner.get("sources", ())
+            index = binding["sourceIndex"]
+            if not isinstance(index, int) or not 0 <= index < len(sources):
+                self.add("MEDIA_SOURCE_MISMATCH", record, "sourceBinding/sourceIndex")
+                return None
+            source = sources[index]
+            if source.get("binding") != "embedded":
+                self.add("MEDIA_SOURCE_MISMATCH", record, "sourceBinding/sourceIndex")
+                return None
+        if not source.get("content") or not source.get("provenance"):
+            self.add("MEDIA_SOURCE_UNVERIFIED", record, "sourceBinding", blocked=True)
+            return None
+        return source
 
     def exam_edge(self, owner: dict, target: dict) -> None:
         """Register an exact non-ID Exam dependency without inventing persisted IDs."""
@@ -818,7 +869,7 @@ def validate_whole_app(records: list[dict], *, schemas: WholeAppSchemas,
                         trusted_foundation_authorities=trusted_foundation_authorities,
                         trusted_exam_authorities=trusted_exam_authorities,
                         trusted_evidence=set(trusted_evidence),
-                        limit=limit, require_eligibility=require_eligibility)
+                        limit=limit, require_eligibility=require_eligibility, schemas=schemas)
     state.make_index()
     for record in records:
         state.visit_record(record)
