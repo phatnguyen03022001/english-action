@@ -396,6 +396,17 @@ class HistoryTests(unittest.TestCase):
 
 
 class IsolationTests(unittest.TestCase):
+    @staticmethod
+    def synthetic_content_checkout(repo, sha, path, token=None):
+        if repo == "english-content":
+            (path / "schemas").mkdir(parents=True)
+        elif repo == "english-action":
+            regression = path / "tests" / "english-content" / "test_source_bindings.py"
+            regression.parent.mkdir(parents=True)
+            regression.touch()
+        else:
+            raise AssertionError("Unexpected synthetic repository")
+
     def test_child_commands_have_no_credentials_or_public_workflow_output_files(self):
         with patch.dict(os.environ, {"CENTRAL_CI_TOKEN": "do-not-pass", "GITHUB_TOKEN": "hidden",
                                      "GIT_CONFIG_COUNT": "1", "GITHUB_STEP_SUMMARY": "private"}):
@@ -449,31 +460,163 @@ class IsolationTests(unittest.TestCase):
         self.assertNotIn("secret", repr(counts))
 
     def test_phase_outcomes_keep_schema_engine_and_private_failures_distinct(self):
-        for failed in range(3):
+        for failed in range(4):
             with self.subTest(failed=failed), tempfile.TemporaryDirectory() as tmp, \
                     patch.dict(os.environ, {"RUNNER_TEMP": tmp, "GITHUB_SHA": "c" * 40}), \
-                    patch.object(ci, "checkout"), contextlib.redirect_stdout(io.StringIO()) as output:
-                checks = [i != failed for i in range(3)]
+                    patch.object(ci, "checkout", side_effect=self.synthetic_content_checkout), \
+                    contextlib.redirect_stdout(io.StringIO()) as output:
+                checks = [i != failed for i in range(4)]
                 results = iter([True, True] + checks)
                 def run_command(args, cwd, **kwargs):
                     if kwargs.get("test_counts") is not None:
-                        kwargs["test_counts"].append({"tests": 1, "skipped": 0})
+                        kwargs["test_counts"].append({
+                            "tests": 9 if kwargs.get("expected_tests") == 9 else 1,
+                            "skipped": 0, "failures": 0, "errors": 0,
+                        })
                     return next(results)
                 with patch.object(ci, "command", side_effect=run_command) as run:
                     self.assertEqual(ci.verify("english-content", "a" * 40,
                                                {"pin": "b" * 40}, "content-quality", "secret"), "FAIL")
-                self.assertEqual(run.call_count, 5)
+                self.assertEqual(run.call_count, 6)
             evidence = json.loads(output.getvalue())
             self.assertEqual(evidence["check_outcomes"],
-                             ["FAIL" if i == failed else "PASS" for i in range(3)])
+                             ["FAIL" if i == failed else "PASS" for i in range(4)])
 
     def test_suite_failure_cannot_be_masked_by_later_success(self):
         with tempfile.TemporaryDirectory() as tmp, \
-                patch.dict(os.environ, {"RUNNER_TEMP": tmp}), patch.object(ci, "checkout"), \
-                patch.object(ci, "command", side_effect=[True, True, True, False, True]):
+                patch.dict(os.environ, {"RUNNER_TEMP": tmp}), \
+                patch.object(ci, "checkout", side_effect=self.synthetic_content_checkout), \
+                patch.object(ci, "command", side_effect=[True, True, True, True, False, True]):
             outcome = ci.verify("english-content", "a" * 40,
                                 {"pin": "b" * 40}, "content-quality", "not-in-child")
         self.assertEqual(outcome, "FAIL")
+
+    def test_f01_invocation_uses_pinned_engine_and_scoped_real_schema_root(self):
+        with tempfile.TemporaryDirectory() as tmp, \
+                patch.dict(os.environ, {"RUNNER_TEMP": tmp, "GITHUB_SHA": "c" * 40,
+                                        "CENTRAL_CI_TOKEN": "never-pass",
+                                        "ENGLISH_CONTENT_SCHEMA_ROOT": "/untrusted"}), \
+                patch.object(ci, "checkout", side_effect=self.synthetic_content_checkout) as checkout, \
+                patch.object(ci, "command") as execute, \
+                contextlib.redirect_stdout(io.StringIO()) as output:
+            def run_command(args, cwd, **kwargs):
+                if kwargs.get("expected_tests") == 9:
+                    self.assertTrue(Path(kwargs["env"]["ENGLISH_CONTENT_SCHEMA_ROOT"]).is_dir())
+                if kwargs.get("test_counts") is not None:
+                    kwargs["test_counts"].append({
+                        "tests": 9 if kwargs.get("expected_tests") == 9 else 7,
+                        "skipped": 0, "failures": 0, "errors": 0,
+                    })
+                return True
+            execute.side_effect = run_command
+            self.assertEqual(ci.verify("english-content", "a" * 40,
+                                       {"pin": "b" * 40}, "content-quality", "secret"), "PASS")
+            self.assertEqual(checkout.call_args_list[1].args[:2],
+                             ("english-action", "b" * 40))
+            self.assertEqual(execute.call_count, 6)
+            regression_calls = [
+                call for call in execute.call_args_list
+                if "test_source_bindings.py" in call.args[0]
+            ]
+            self.assertEqual(len(regression_calls), 1)
+            regression = regression_calls[0]
+            self.assertEqual(regression.args[0][1:4], ["-m", "unittest", "discover"])
+            self.assertEqual(regression.args[0][6:8],
+                             ["-p", "test_source_bindings.py"])
+            self.assertEqual(Path(regression.args[0][5]),
+                             checkout.call_args_list[1].args[2] / "tests" /
+                             "english-content")
+            self.assertEqual(regression.kwargs["env"]["ENGLISH_CONTENT_SCHEMA_ROOT"],
+                             str(regression.args[1] / "schemas"))
+            self.assertEqual(regression.kwargs["expected_tests"], 9)
+            for call in execute.call_args_list[2:]:
+                self.assertNotIn("CENTRAL_CI_TOKEN", call.kwargs["env"])
+                if call != regression:
+                    self.assertNotIn("ENGLISH_CONTENT_SCHEMA_ROOT", call.kwargs["env"])
+                    self.assertIsNone(call.kwargs["expected_tests"])
+        evidence = json.loads(output.getvalue())
+        self.assertEqual(evidence["check_outcomes"], ["PASS"] * 4)
+        self.assertEqual([count["tests"] for count in evidence["test_counts"]],
+                         [7, 9, 7])
+
+    def test_missing_invalid_or_symlinked_consumer_schema_root_blocks(self):
+        for kind in ("missing", "file", "symlink"):
+            with self.subTest(kind=kind), tempfile.TemporaryDirectory() as tmp, \
+                    patch.dict(os.environ, {"RUNNER_TEMP": tmp}):
+                def checkout(repo, sha, path, token=None):
+                    if repo == "english-action":
+                        self.synthetic_content_checkout(repo, sha, path, token)
+                    else:
+                        path.mkdir()
+                        if kind == "file":
+                            (path / "schemas").write_text("not a directory")
+                        elif kind == "symlink":
+                            (path / "schemas").symlink_to(tmp, target_is_directory=True)
+                with patch.object(ci, "checkout", side_effect=checkout), \
+                        patch.object(ci, "command") as command:
+                    with self.assertRaisesRegex(ci.Blocked, "consumer schemas unavailable"):
+                        ci.verify("english-content", "a" * 40, {"pin": "b" * 40},
+                                  "content-quality", "secret")
+                    command.assert_not_called()
+
+    def test_missing_pinned_f01_regression_blocks_before_test_execution(self):
+        with tempfile.TemporaryDirectory() as tmp, \
+                patch.dict(os.environ, {"RUNNER_TEMP": tmp}):
+            def checkout(repo, sha, path, token=None):
+                if repo == "english-content":
+                    (path / "schemas").mkdir(parents=True)
+                else:
+                    path.mkdir()
+            with patch.object(ci, "checkout", side_effect=checkout), \
+                    patch.object(ci, "command") as command:
+                with self.assertRaisesRegex(ci.Blocked, "Pinned Engine F01 regression unavailable"):
+                    ci.verify("english-content", "a" * 40,
+                              {"pin": "b" * 40}, "content-quality", "secret")
+                command.assert_not_called()
+
+    def test_zero_or_unexpected_f01_discovery_is_blocked(self):
+        for total in (0, 8, 10):
+            script = ("import sys; print('private output'); "
+                      f"print('Ran {total} tests in 0.01s', file=sys.stderr); "
+                      "print('OK', file=sys.stderr)")
+            counts = []
+            with self.subTest(total=total), tempfile.TemporaryDirectory() as tmp, \
+                    contextlib.redirect_stdout(io.StringIO()) as output:
+                with self.assertRaisesRegex(ci.Blocked, "Unexpected unittest discovery count"):
+                    ci.command([sys.executable, "-c", script], Path(tmp),
+                               test_counts=counts, expected_tests=9)
+            self.assertEqual(counts, [])
+            self.assertEqual(output.getvalue(), "")
+
+    def test_f01_assertion_failure_preserves_numeric_counts_without_private_output(self):
+        script = ("import sys; print('private stdout'); "
+                  "print('private stderr', file=sys.stderr); "
+                  "print('Ran 9 tests in 0.01s', file=sys.stderr); "
+                  "print('FAILED (failures=1)', file=sys.stderr); sys.exit(1)")
+        counts = []
+        with tempfile.TemporaryDirectory() as tmp, \
+                contextlib.redirect_stdout(io.StringIO()) as output:
+            self.assertFalse(ci.command([sys.executable, "-c", script], Path(tmp),
+                                        test_counts=counts, expected_tests=9))
+        self.assertEqual(counts, [{"tests": 9, "skipped": 0,
+                                   "failures": 1, "errors": 0}])
+        self.assertEqual(output.getvalue(), "")
+
+    def test_f01_skips_and_reported_failures_block_success(self):
+        for summary, key in (("OK (skipped=1)", "skipped"),
+                             ("FAILED (failures=1)", "failures"),
+                             ("FAILED (errors=1)", "errors")):
+            script = ("import sys; print('private output'); "
+                      "print('Ran 9 tests in 0.01s', file=sys.stderr); "
+                      f"print({summary!r}, file=sys.stderr)")
+            counts = []
+            with self.subTest(key=key), tempfile.TemporaryDirectory() as tmp, \
+                    contextlib.redirect_stdout(io.StringIO()) as output:
+                self.assertFalse(ci.command([sys.executable, "-c", script], Path(tmp),
+                                            test_counts=counts, expected_tests=9))
+            self.assertEqual(counts[0]["tests"], 9)
+            self.assertEqual(counts[0][key], 1)
+            self.assertEqual(output.getvalue(), "")
 
     def test_checkout_checks_exact_sha_and_never_persists_credentials(self):
         with tempfile.TemporaryDirectory() as tmp, patch.object(ci, "command", return_value=True) as command, \

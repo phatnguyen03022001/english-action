@@ -237,7 +237,7 @@ def clean_env():
                             "GITHUB_STEP_SUMMARY", "GITHUB_STATE"}}
 
 
-def command(args, cwd, env=None, timeout=300, *, test_counts=None):
+def command(args, cwd, env=None, timeout=300, *, test_counts=None, expected_tests=None):
     try:
         # Only unittest's numeric terminal summary may leave private scratch.
         # All stdout and the raw diagnostic bytes remain redacted.
@@ -254,13 +254,19 @@ def command(args, cwd, env=None, timeout=300, *, test_counts=None):
                 totals = re.findall(rb"(?m)^Ran ([0-9]{1,12}) tests? in [0-9.]+s\r?$", tail)
                 if not totals:
                     raise Blocked("Test discovery summary unavailable; details redacted")
+                total = int(totals[-1])
+                if total == 0 or (expected_tests is not None and total != expected_tests):
+                    raise Blocked("Unexpected unittest discovery count; details redacted")
                 skipped = re.findall(rb"skipped=([0-9]{1,12})", tail)
                 failures = re.findall(rb"failures=([0-9]{1,12})", tail)
                 errors = re.findall(rb"errors=([0-9]{1,12})", tail)
-                test_counts.append({"tests": int(totals[-1]),
+                test_counts.append({"tests": total,
                                     "skipped": int(skipped[-1]) if skipped else 0,
                                     "failures": int(failures[-1]) if failures else 0,
                                     "errors": int(errors[-1]) if errors else 0})
+                if expected_tests is not None and any(
+                        test_counts[-1][key] for key in ("skipped", "failures", "errors")):
+                    return False
         return result.returncode == 0
     except (OSError, subprocess.TimeoutExpired):
         raise Blocked("Command unavailable or timed out; details redacted") from None
@@ -292,6 +298,13 @@ def verify(repo, sha, target, suite, token):
         source, engine = root / "source", root / "engine"
         checkout(repo, sha, source, token)
         checkout("english-action", target["pin"], engine)
+        if suite == "content-quality":
+            schema_root = source / "schemas"
+            regression = engine / "tests" / "english-content" / "test_source_bindings.py"
+            if not schema_root.is_dir() or schema_root.is_symlink():
+                raise Blocked("Actual consumer schemas unavailable; details redacted")
+            if not regression.is_file():
+                raise Blocked("Pinned Engine F01 regression unavailable; details redacted")
         # A venv for every suite avoids pin/dependency bleed between consumers.
         python = root / "venv/bin/python"
         for args in ([sys.executable, "-m", "venv", str(root / "venv")],
@@ -300,7 +313,10 @@ def verify(repo, sha, target, suite, token):
             if not command(args, root):
                 raise Blocked("Pinned tool installation failed; details redacted")
         env = clean_env()
+        if suite == "content-quality":
+            env.pop("ENGLISH_CONTENT_SCHEMA_ROOT", None)
         env["RUNNER_TEMP"] = str(root)
+        regression_command = None
         if suite == "spec-validation":
             spec_command = [str(python), "-m", "english_action.english.spec_validate",
                             "--root", str(source)]
@@ -308,9 +324,12 @@ def verify(repo, sha, target, suite, token):
                 spec_command.append("--product-locks")
             commands = [spec_command]
         elif suite == "content-quality":
+            regression_command = [str(python), "-m", "unittest", "discover",
+                                  "-s", str(regression.parent), "-p", regression.name, "-v"]
             commands = [
                 [str(python), "-m", "english_action.content.cli", "schemas-check", "--schemas", "schemas"],
                 [str(python), "-m", "unittest", "discover", "-s", str(engine / "tests"), "-p", "test_*.py", "-v"],
+                regression_command,
                 [str(python), "-m", "unittest", "discover", "-s", "tests/integration", "-p", "test_*.py", "-v"],
             ]
         elif suite == "spawn-draft":
@@ -323,9 +342,13 @@ def verify(repo, sha, target, suite, token):
             raise Blocked("Unknown suite")
         # Execute every check, preserving failure even if a subsequent check passes.
         counts = []
-        outcomes = [command(args, source, env=env,
-                            test_counts=counts if args[1:3] == ["-m", "unittest"] else None)
-                    for args in commands]
+        outcomes = [command(
+            args, source,
+            env=({**env, "ENGLISH_CONTENT_SCHEMA_ROOT": str(schema_root)}
+                 if args is regression_command else env),
+            test_counts=counts if args[1:3] == ["-m", "unittest"] else None,
+            expected_tests=9 if args is regression_command else None,
+        ) for args in commands]
         if counts:
             print(json.dumps({"repository": f"{CONFIG['owner']}/{repo}",
                               "source_sha": sha, "workflow_sha": os.environ["GITHUB_SHA"],
