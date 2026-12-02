@@ -184,6 +184,47 @@ class RecoveryTests(unittest.TestCase):
                 with self.assertRaises(ci.Blocked):
                     ci.revision_targets(self.target, self.api.hist)
 
+    def test_e04_adoption_preserves_all_historical_pins_and_current_gate(self):
+        self.target.update(e02_from="b" * 40, e02_pin="f" * 40,
+                           e02_product_revisions=["b" * 40],
+                           e03_from="d" * 40, e03_pin="9" * 40,
+                           e04_from="e" * 40, e04_pin="8" * 40)
+        targets = ci.revision_targets(self.target, self.api.hist)
+        self.assertEqual([targets[sha]["pin"] for sha in self.api.hist],
+                         [c * 40 for c in "aff98"])
+        self.assertEqual([targets[sha].get("e04_active", False) for sha in self.api.hist],
+                         [False, False, False, False, True])
+        self.assertTrue(targets[self.api.hist[-1]]["e02_active"])
+        self.assertTrue(targets[self.api.hist[-1]]["e03_active"])
+        self.api.status_map = {
+            sha: [status(suite, pin=targets[sha]["pin"]) for suite in self.target["suites"]]
+            for sha in self.api.hist
+        }
+        self.assertEqual(ci.select_work(self.api, "english-content", self.target,
+                                        "", "ci[bot]"), [])
+        self.api.status_map[self.api.hist[-1]] = [
+            status(suite, pin="9" * 40) for suite in self.target["suites"]]
+        self.assertEqual(ci.select_work(self.api, "english-content", self.target,
+                                        "", "ci[bot]"),
+                         [(self.api.hist[-1], self.target["suites"])])
+
+    def test_e04_missing_or_out_of_order_adoption_fails_closed(self):
+        self.target.update(e02_from="b" * 40, e02_pin="f" * 40,
+                           e02_product_revisions=["b" * 40],
+                           e03_from="d" * 40, e03_pin="9" * 40,
+                           e04_pin="8" * 40)
+        with self.assertRaises(ci.Blocked):
+            ci.revision_targets(self.target, self.api.hist)
+        for adoption in ("0" * 40, "c" * 40, "d" * 40):
+            with self.subTest(adoption=adoption):
+                self.target["e04_from"] = adoption
+                with self.assertRaises(ci.Blocked):
+                    ci.revision_targets(self.target, self.api.hist)
+        self.target["e04_from"] = "e" * 40
+        del self.target["e03_from"]
+        with self.assertRaises(ci.Blocked):
+            ci.revision_targets(self.target, self.api.hist)
+
     def test_e02_unverified_product_revision_blocks_before_private_execution(self):
         self.target.update(e02_from="d" * 40, e02_pin="f" * 40,
                            e02_product_revisions=["0" * 40])
@@ -702,6 +743,57 @@ class IsolationTests(unittest.TestCase):
                     self.assertEqual(json.loads(env["ENGLISH_PRODUCT_AUTHORITY_ROOTS"]), roots)
                 else:
                     self.assertNotIn("ENGLISH_PRODUCT_AUTHORITY_ROOTS", env)
+
+    def test_e04_explicit_actual_schema_regression_is_required_and_isolated(self):
+        target = {"pin": "8" * 40, "e02_active": True, "e03_active": True,
+                  "e04_active": True, "e02_product_revisions": ["d" * 40]}
+        for mode in ("pass", "fail", "missing", "symlink", "inactive"):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as tmp, \
+                    patch.dict(os.environ, {"RUNNER_TEMP": tmp, "GITHUB_SHA": "c" * 40,
+                                            "CENTRAL_CI_TOKEN": "never-pass"}):
+                def checkout(repo, sha, path, token=None):
+                    if repo == "english":
+                        path.mkdir()
+                        return
+                    self.synthetic_content_checkout(repo, sha, path, token)
+                    if repo == "english-content":
+                        integration = path / "tests" / "integration"
+                        integration.mkdir(parents=True)
+                        for name in ("foundation_authority.py", "test_foundation_recipe_authority.py",
+                                     "exam_authority.py", "test_exam_composition.py"):
+                            (integration / name).touch()
+                        e04 = integration / "test_audio_alignment.py"
+                        if mode == "symlink":
+                            e04.symlink_to(integration / "test_exam_composition.py")
+                        elif mode not in ("missing", "inactive"):
+                            e04.touch()
+                def execute(args, *unused, **kwargs):
+                    return not (mode == "fail" and "test_audio_alignment.py" in args)
+                with patch.object(ci, "checkout", side_effect=checkout) as checked, \
+                        patch.object(ci, "command", side_effect=execute) as command:
+                    selected = {**target, "e04_active": mode != "inactive"}
+                    if mode in ("missing", "symlink"):
+                        with self.assertRaises(ci.Blocked):
+                            ci.verify("english-content", "a" * 40, selected,
+                                      "content-quality", "secret")
+                        command.assert_not_called()
+                        continue
+                    self.assertEqual(ci.verify("english-content", "a" * 40, selected,
+                                              "content-quality", "secret"),
+                                     "FAIL" if mode == "fail" else "PASS")
+                    self.assertIn(("english-action", "8" * 40),
+                                  [call.args[:2] for call in checked.call_args_list])
+                    calls = [call for call in command.call_args_list
+                             if "test_audio_alignment.py" in call.args[0]]
+                    if mode == "inactive":
+                        self.assertEqual(calls, [])
+                    else:
+                        self.assertEqual(len(calls), 1)
+                        self.assertEqual(calls[0].kwargs["expected_tests"], 21)
+                        self.assertNotIn("CENTRAL_CI_TOKEN", calls[0].kwargs["env"])
+                    self.assertTrue(any("tests/integration" in call.args[0]
+                                        and "test_*.py" in call.args[0]
+                                        for call in command.call_args_list))
 
     def test_missing_invalid_or_symlinked_consumer_schema_root_blocks(self):
         for kind in ("missing", "file", "symlink"):

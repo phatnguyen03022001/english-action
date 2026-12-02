@@ -162,6 +162,12 @@ def revision_targets(target, history):
     """Bind exact consumer revisions to their adopted Engine, not the latest pin."""
     fields = {"e02_from", "e02_pin", "e02_product_revisions"}
     e03_fields = {"e03_from", "e03_pin"}
+    e04_fields = {"e04_from", "e04_pin"}
+    if e04_fields.intersection(target):
+        if not e04_fields.issubset(target):
+            raise Blocked("Incomplete E04 adoption configuration")
+        if not e03_fields.issubset(target):
+            raise Blocked("E04 adoption requires E03 history configuration")
     if not fields.intersection(target):
         if e03_fields.intersection(target):
             raise Blocked("E03 adoption requires E02 history configuration")
@@ -191,6 +197,14 @@ def revision_targets(target, history):
         adopted = {**current, "pin": pin_e03, "e03_active": True}
         for sha in history[history.index(adoption_e03):]:
             result[sha] = adopted
+        if e04_fields.intersection(target):
+            adoption_e04 = valid_sha(target["e04_from"])
+            pin_e04 = valid_sha(target["e04_pin"])
+            if adoption_e04 not in history or history.index(adoption_e04) <= history.index(adoption_e03):
+                raise Blocked("E04 adoption SHA absent or out of order in verified main history")
+            adopted = {**adopted, "pin": pin_e04, "e04_active": True}
+            for sha in history[history.index(adoption_e04):]:
+                result[sha] = adopted
     return result
 
 
@@ -350,6 +364,8 @@ def verify(repo, sha, target, suite, token):
             required = ["foundation_authority.py", "test_foundation_recipe_authority.py"]
             if target.get("e03_active"):
                 required.extend(("exam_authority.py", "test_exam_composition.py"))
+            if target.get("e04_active"):
+                required.append("test_audio_alignment.py")
             for filename in required:
                 regression_path = source / "tests" / "integration" / filename
                 if not regression_path.is_file() or regression_path.is_symlink():
@@ -371,6 +387,7 @@ def verify(repo, sha, target, suite, token):
             env.pop("ENGLISH_CONTENT_SCHEMA_ROOT", None)
         env["RUNNER_TEMP"] = str(root)
         regression_command = None
+        e04_command = None
         private_command = None
         if suite == "spec-validation":
             spec_command = [str(python), "-m", "english_action.english.spec_validate",
@@ -387,6 +404,10 @@ def verify(repo, sha, target, suite, token):
                 regression_command = [str(python), "-m", "unittest", "discover",
                                       "-s", str(regression.parent), "-p", regression.name, "-v"]
                 commands.append(regression_command)
+            if repo == "english-content" and target.get("e04_active"):
+                e04_command = [str(python), "-m", "unittest", "discover",
+                               "-s", "tests/integration", "-p", "test_audio_alignment.py", "-v"]
+                commands.append(e04_command)
             private_command = [str(python), "-m", "unittest", "discover",
                                "-s", "tests/integration", "-p", "test_*.py", "-v"]
             commands.append(private_command)
@@ -407,7 +428,7 @@ def verify(repo, sha, target, suite, token):
                  {**env, "ENGLISH_PRODUCT_AUTHORITY_ROOTS": json.dumps(product_roots)}
                  if args is private_command and product_roots else env),
             test_counts=counts if args[1:3] == ["-m", "unittest"] else None,
-            expected_tests=9 if args is regression_command else None,
+            expected_tests=9 if args is regression_command else 21 if args is e04_command else None,
         ) for args in commands]
         if counts:
             print(json.dumps({"repository": f"{CONFIG['owner']}/{repo}",
