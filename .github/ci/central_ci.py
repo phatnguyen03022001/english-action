@@ -241,6 +241,12 @@ def revision_targets(target, history):
     e05_fields = {"e05_from", "e05_pin"}
     int02_fields = {"int02_from", "int02_pin"}
     int01_fields = {"int01_from", "int01_pin"}
+    int03_fields = {"int03_from", "int03_pin"}
+    if int03_fields.intersection(target):
+        if not int03_fields.issubset(target):
+            raise Blocked("Incomplete INT-03 adoption configuration")
+        if not int01_fields.issubset(target):
+            raise Blocked("INT-03 adoption requires INT-01 history configuration")
     if int01_fields.intersection(target):
         if not int01_fields.issubset(target):
             raise Blocked("Incomplete INT-01 adoption configuration")
@@ -322,6 +328,14 @@ def revision_targets(target, history):
                         adopted = {**adopted, "pin": pin_int01, "int01_active": True}
                         for sha in history[history.index(adoption_int01):]:
                             result[sha] = adopted
+                        if int03_fields.intersection(target):
+                            adoption_int03 = valid_sha(target["int03_from"])
+                            pin_int03 = valid_sha(target["int03_pin"])
+                            if adoption_int03 not in history or history.index(adoption_int03) <= history.index(adoption_int01):
+                                raise Blocked("INT-03 adoption SHA absent or out of order in verified main history")
+                            adopted = {**adopted, "pin": pin_int03, "int03_active": True}
+                            for sha in history[history.index(adoption_int03):]:
+                                result[sha] = adopted
     return result
 
 
@@ -381,7 +395,7 @@ def historical_declared_pins(target, history, public_history):
     if not isinstance(boundaries, list) or not boundaries:
         raise Blocked("Invalid historical pin boundaries")
     pairs = list(boundaries)
-    for name in ("e02", "e03", "e04", "e05", "int02", "int01"):
+    for name in ("e02", "e03", "e04", "e05", "int02", "int01", "int03"):
         if f"{name}_from" in target:
             pairs.append([target[f"{name}_from"], target.get(f"{name}_pin")])
     previous = -1
@@ -701,6 +715,8 @@ def verify(repo, sha, target, suite, token):
                 required.append("test_diagnostic_limits.py")
             if target.get("int01_active"):
                 required.append("test_answer_ownership.py")
+            if target.get("int03_active"):
+                required.append("test_canonical_answer_compatibility.py")
             integration = source / "tests" / "integration"
             if (source / "tests").is_symlink() or integration.is_symlink():
                 raise Blocked("Required version-bound private integration unavailable; details redacted")
@@ -731,6 +747,7 @@ def verify(repo, sha, target, suite, token):
         e05_command = None
         int02_command = None
         int01_command = None
+        int03_command = None
         private_command = None
         if suite == "spec-validation":
             spec_command = [str(python), "-m", "english_action.english.spec_validate",
@@ -771,6 +788,10 @@ def verify(repo, sha, target, suite, token):
                 int01_command = [str(python), "-m", "unittest", "discover",
                                  "-s", "tests/integration", "-p", "test_answer_ownership.py", "-v"]
                 commands.append(int01_command)
+            if repo == "english-content" and target.get("int03_active"):
+                int03_command = [str(python), "-m", "unittest", "discover",
+                                 "-s", "tests/integration", "-p", "test_canonical_answer_compatibility.py", "-v"]
+                commands.append(int03_command)
             private_command = [str(python), "-m", "unittest", "discover",
                                "-s", "tests/integration", "-p", "test_*.py", "-v"]
             commands.append(private_command)
@@ -791,12 +812,12 @@ def verify(repo, sha, target, suite, token):
                  {**env, "ENGLISH_PRODUCT_AUTHORITY_ROOTS": json.dumps(product_roots)}
                  if (args is private_command or args is e02_command or args is e03_command
                      or args is e05_command or args is int02_command
-                     or args is int01_command) and product_roots else env),
+                     or args is int01_command or args is int03_command) and product_roots else env),
             test_counts=counts if args[1:3] == ["-m", "unittest"] else None,
             expected_tests=(9 if args is regression_command else 8 if args is e02_command
                             else 21 if args is e03_command or args is e04_command
                             else 23 if args is e05_command else 6 if args is int02_command
-                            else 12 if args is int01_command else None),
+                            else 12 if args is int01_command else 18 if args is int03_command else None),
         ) for args in commands]
         if counts:
             print(json.dumps({"repository": f"{CONFIG['owner']}/{repo}",
@@ -897,6 +918,8 @@ def main():
                 raise Blocked("Incomplete INT-02 adoption configuration")
             if repo == "english-content" and not {"int01_from", "int01_pin"}.issubset(target):
                 raise Blocked("Incomplete INT-01 adoption configuration")
+            if repo == "english-content" and not {"int03_from", "int03_pin"}.issubset(target):
+                raise Blocked("Incomplete INT-03 adoption configuration")
             history = api.history(repo, target)
             head = history[-1]
             current_target = revision_targets(target, history)[head]
