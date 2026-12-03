@@ -350,10 +350,18 @@ class _Validation:
         if kind in ("foundation_item", "exam_item"):
             answer = self.link(record, {"scope": "canonical", "targetKind": "answer_spec",
                                         **record["answerSpecRef"]}, "answerSpecRef")
-            if answer is not None and answer.get("itemRef") != {
-                    "scope": "canonical", "targetKind": kind,
-                    "id": record["id"], "revision": record["revision"]}:
-                self.add("ANSWER_ITEM_BINDING", record, "answerSpecRef")
+            if answer is not None:
+                if answer.get("itemRef") != {
+                        "scope": "canonical", "targetKind": kind,
+                        "id": record["id"], "revision": record["revision"]}:
+                    self.add("ANSWER_ITEM_BINDING", record, "answerSpecRef")
+                elif _key(answer) in self.external_keys:
+                    # Active AnswerSpecs check these bindings on their own visit.
+                    # Canonical AnswerSpecs are resolved but not visited.
+                    if not _response_matches(record.get("response", {}), answer.get("response", {})):
+                        self.add("ANSWER_RESPONSE_MISMATCH", record, "response")
+                    if not _source_bindings_match(record, answer):
+                        self.add("ANSWER_SOURCE_MISMATCH", record, "sources")
             for n, source in enumerate(record.get("sources", ())):
                 if source["binding"] == "shared":
                     self.link(record, source["ref"], f"sources/{n}/ref", cycle_edge=True)
