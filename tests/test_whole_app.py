@@ -319,6 +319,77 @@ class WholeAppTest(unittest.TestCase):
         source["content"]["text"] = "Different."
         self.assertIn("MEDIA_SOURCE_MISMATCH", codes(self.check([source, media])))
 
+    def image_pair(self, facts, origin="deterministic_static_png_svg"):
+        source = stimulus()
+        provenance = {"sourceRef": "synthetic:image", "evidenceRefs": [],
+                      "rightsEvidenceRefs": []}
+        source.update(content=deepcopy(facts), provenance=provenance)
+        image = {"kind": "image_source", "schemaVersion": 1,
+                 "sourceBinding": {"binding": "shared", "ref": ref("stimulus", "st_test")},
+                 "provenance": provenance, "intendedUse": "Synthetic test only",
+                 "assetState": "not_generated", "renderingOrigin": origin,
+                 "sourceFacts": deepcopy(facts), "sceneDescription": "Synthetic visual",
+                 "requiredObjects": [{"key": "a", "description": "Visual object A"}],
+                 "altText": "Synthetic visual"}
+        return source, image
+
+    def test_deterministic_image_scene_claims_fail_closed(self):
+        # Even linked free-text scene relations cannot distinguish a reviewed
+        # exact data graphic from an ordinary illustration.
+        scenes = {
+            "ordinary": {"kind": "scene", "description": "A book beside a cup.",
+                         "objects": ["book", "cup"], "relations": [
+                             {"subject": "book", "relation": "beside", "object": "cup"}]},
+            "claimed_diagram": {"kind": "scene", "description": "A process diagram.",
+                                "objects": ["intake", "filter"]},
+            "process": {"kind": "scene", "description": "Intake flows to filter.",
+                        "objects": ["intake", "filter"], "relations": [
+                            {"subject": "intake", "relation": "flows to", "object": "filter"}]},
+            "map": {"kind": "scene", "description": "Station north of park.",
+                    "objects": ["station", "park"], "relations": [
+                        {"subject": "station", "relation": "north of", "object": "park"}]},
+        }
+        for name, facts in scenes.items():
+            with self.subTest(scene=name):
+                source, image = self.image_pair(facts)
+                image["intendedUse"] = "Educational diagram"
+                result = self.check([source, image])
+                self.assertEqual(result["status"], "FAIL", result)
+                self.assertIn("MEDIA_DETERMINISTIC_SOURCE_REQUIRES_CHART_OR_TABLE_FACTS",
+                              codes(result))
+                self.assertFalse(result["publicationEligible"])
+                image["renderingOrigin"] = "ai_pre_generated"
+                self.assertEqual(self.check([source, image])["status"], "PASS")
+
+    def test_deterministic_image_chart_and_table_source_only(self):
+        chart = {"kind": "chart_facts", "axes": {"xLabel": "Day", "yLabel": "Count"},
+                 "categories": ["A", "B"], "series": [{"label": "Count", "values": [1, 2]}],
+                 "unit": "count"}
+        table = {"kind": "table", "columns": [{"key": "n", "label": "Count"}],
+                 "rows": [{"label": "A", "cells": [{"columnKey": "n", "value": 1}]}]}
+        for facts in (chart, table):
+            with self.subTest(kind=facts["kind"]):
+                source, image = self.image_pair(facts)
+                result = self.check([source, image])
+                self.assertEqual(result["status"], "PASS", result)
+                self.assertFalse(result["publicationEligible"])
+                result = self.check([source, image], require_eligibility=True)
+                self.assertEqual(result["status"], "BLOCKED", result)
+                self.assertIn("MEDIA_NOT_GENERATED", codes(result))
+                self.assertFalse(result["publicationEligible"])
+
+        source, image = self.image_pair(chart)
+        image["sourceFacts"]["series"][0]["values"].pop()
+        result = self.check([source, image])
+        self.assertEqual(result["status"], "FAIL", result)
+        self.assertIn("MEDIA_CHART_SHAPE", codes(result))
+
+        source, image = self.image_pair(chart)
+        image["scaleConstraints"] = [{"axis": "y", "minimum": 0, "maximum": 1}]
+        result = self.check([source, image])
+        self.assertEqual(result["status"], "FAIL", result)
+        self.assertIn("MEDIA_CHART_SCALE", codes(result))
+
     def test_evidence_unavailable_is_blocked_and_never_pass(self):
         result = self.check([stimulus(), item(), answer()], require_eligibility=True)
         self.assertEqual(result["status"], "BLOCKED")

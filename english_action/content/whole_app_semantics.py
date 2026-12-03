@@ -238,6 +238,12 @@ def check_core_structured(record, state) -> None:
 
 def _image_check(record, state) -> None:
     facts = record["sourceFacts"]
+    # Free-text scene relations cannot establish the reviewed data-graphic
+    # exception. Enforce the source boundary even with older consumer schemas.
+    if (record.get("renderingOrigin") == "deterministic_static_png_svg"
+            and facts["kind"] not in ("chart_facts", "table")):
+        state.add("MEDIA_DETERMINISTIC_SOURCE_REQUIRES_CHART_OR_TABLE_FACTS",
+                  record, "sourceFacts/kind")
     objects = {obj["key"] for obj in record["requiredObjects"]}
     if len(objects) != len(record["requiredObjects"]):
         state.add("MEDIA_OBJECT_DUPLICATE", record, "requiredObjects")
