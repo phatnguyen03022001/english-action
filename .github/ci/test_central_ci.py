@@ -512,6 +512,71 @@ class RecoveryTests(unittest.TestCase):
         select.assert_not_called()
         self.assertIn("Incomplete INT-03 adoption configuration", logs.getvalue())
 
+    def contract_gap_target(self):
+        self.target.update(e02_from="b" * 40, e02_pin="f" * 40,
+                           e02_product_revisions=["b" * 40],
+                           e03_from="c" * 40, e03_pin="9" * 40,
+                           e04_from="d" * 40, e04_pin="8" * 40,
+                           e05_from="e" * 40, e05_pin="7" * 40,
+                           int02_from="6" * 40, int02_pin="5" * 40,
+                           int01_from="3" * 40, int01_pin="1" * 40,
+                           int03_from="2" * 40, int03_pin="0" * 40,
+                           contract_gap_from="1" * 40, contract_gap_pin="4" * 40,
+                           contract_gap_product_revision="c" * 40)
+        self.api.hist.extend(("6" * 40, "3" * 40, "2" * 40, "0" * 40,
+                              "1" * 40, "f" * 40))
+
+    def test_contract_gap_adoption_preserves_historical_pins_and_product_roots(self):
+        self.contract_gap_target()
+        targets = ci.revision_targets(self.target, self.api.hist)
+        self.assertEqual([targets[sha]["pin"] for sha in self.api.hist],
+                         [c * 40 for c in "af987510044"])
+        for sha in self.api.hist[:-2]:
+            self.assertEqual(targets[sha]["e02_product_revisions"], ["b" * 40])
+            self.assertFalse(targets[sha].get("contract_gap_active", False))
+        for sha in self.api.hist[-2:]:
+            self.assertEqual(targets[sha]["e02_product_revisions"], ["b" * 40, "c" * 40])
+            self.assertTrue(targets[sha]["contract_gap_active"])
+            self.assertTrue(targets[sha]["int03_active"])
+        declared = ci.historical_declared_pins(
+            {**self.target, "historical_pins": [[self.api.hist[0], self.target["pin"]]]},
+            self.api.hist, {entry["pin"] for entry in targets.values()})
+        self.assertEqual(declared, {sha: entry["pin"] for sha, entry in targets.items()})
+
+    def test_contract_gap_unverified_new_product_revision_blocks_execution(self):
+        self.contract_gap_target()
+        for product_history, expected in ((["b" * 40], "BLOCKED"),
+                                          (["b" * 40, "c" * 40], "PASS")):
+            with self.subTest(expected=expected), \
+                    patch.object(self.api, "history", side_effect=lambda repo, target:
+                                 product_history if repo == "english" else self.api.hist), \
+                    patch.object(ci, "verify", return_value="PASS") as verify, patch.object(ci, "record"):
+                bad = ci.run(self.api, "english-content", self.target,
+                             [(self.api.hist[-1], ["content-quality"])])
+                self.assertEqual(bad, expected == "BLOCKED")
+                if expected == "BLOCKED":
+                    verify.assert_not_called()
+                else:
+                    self.assertEqual(verify.call_args.args[2]["e02_product_revisions"], product_history)
+                self.assertEqual(self.api.results[-1][3], expected)
+
+    def test_contract_gap_missing_invalid_or_out_of_order_adoption_fails_closed(self):
+        self.contract_gap_target()
+        for missing in ("contract_gap_from", "contract_gap_pin",
+                        "contract_gap_product_revision", "int03_from", "int03_pin"):
+            with self.subTest(missing=missing):
+                target = dict(self.target)
+                del target[missing]
+                with self.assertRaises(ci.Blocked):
+                    ci.revision_targets(target, self.api.hist)
+        for field, values in (
+                ("contract_gap_from", ("9" * 40, "2" * 40, "3" * 40, "short", None)),
+                ("contract_gap_pin", ("short", None, "G" * 40)),
+                ("contract_gap_product_revision", ("short", None, "b" * 40))):
+            for value in values:
+                with self.subTest(field=field, value=value), self.assertRaises(ci.Blocked):
+                    ci.revision_targets({**self.target, field: value}, self.api.hist)
+
     def test_e02_e03_unverified_product_revision_blocks_before_private_execution(self):
         self.target.update(e02_from="d" * 40, e02_pin="f" * 40,
                            e02_product_revisions=["0" * 40])
@@ -1401,7 +1466,8 @@ class IsolationTests(unittest.TestCase):
         revisions = ["d" * 40, "e" * 40]
         for stage, filename, count in (
                 ("e02", "test_foundation_recipe_authority.py", 8),
-                ("e03", "test_exam_composition.py", 21)):
+                ("e03", "test_exam_composition.py", 21),
+                ("contract_gap", "test_foundation_recipe_authority.py", 11)):
             for mode in ("pass", "missing", "symlink", "parent-symlink",
                          "tests-symlink", "zero", "few", "many", "skip",
                          "failure", "error", "missing-summary", "incomplete-summary",
@@ -1412,6 +1478,7 @@ class IsolationTests(unittest.TestCase):
                                                 "ENGLISH_PRODUCT_AUTHORITY_ROOTS": "untrusted"}):
                     target = {"pin": "b" * 40, "e02_active": stage == "e03" or mode != "inactive",
                               "e03_active": stage == "e03" and mode != "inactive",
+                              "contract_gap_active": stage == "contract_gap",
                               "e02_product_revisions": revisions}
                     roots = {}
                     def checkout(repo, sha, path, token=None):
@@ -1435,7 +1502,7 @@ class IsolationTests(unittest.TestCase):
                         integration.mkdir(parents=True, exist_ok=True)
                         for name in ("foundation_authority.py", "exam_authority.py"):
                             (integration / name).touch()
-                        for name, expected in (("test_foundation_recipe_authority.py", 8),
+                        for name, expected in (("test_foundation_recipe_authority.py", 11 if stage == "contract_gap" else 8),
                                                ("test_exam_composition.py", 21)):
                             selected = name == filename
                             test_file = integration / name

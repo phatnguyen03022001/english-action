@@ -242,6 +242,12 @@ def revision_targets(target, history):
     int02_fields = {"int02_from", "int02_pin"}
     int01_fields = {"int01_from", "int01_pin"}
     int03_fields = {"int03_from", "int03_pin"}
+    gap_fields = {"contract_gap_from", "contract_gap_pin", "contract_gap_product_revision"}
+    if gap_fields.intersection(target):
+        if not gap_fields.issubset(target):
+            raise Blocked("Incomplete CONTENT-CONTRACT-GAP-01 adoption configuration")
+        if not int03_fields.issubset(target):
+            raise Blocked("CONTENT-CONTRACT-GAP-01 adoption requires INT-03 history configuration")
     if int03_fields.intersection(target):
         if not int03_fields.issubset(target):
             raise Blocked("Incomplete INT-03 adoption configuration")
@@ -336,6 +342,18 @@ def revision_targets(target, history):
                             adopted = {**adopted, "pin": pin_int03, "int03_active": True}
                             for sha in history[history.index(adoption_int03):]:
                                 result[sha] = adopted
+                            if gap_fields.intersection(target):
+                                boundary = valid_sha(target["contract_gap_from"])
+                                pin_gap = valid_sha(target["contract_gap_pin"])
+                                product = valid_sha(target["contract_gap_product_revision"])
+                                if boundary not in history or history.index(boundary) <= history.index(adoption_int03):
+                                    raise Blocked("Contract gap adoption SHA absent or out of order in verified main history")
+                                if product in revisions:
+                                    raise Blocked("Contract gap Product revision must be a distinct reviewed adoption")
+                                adopted = {**adopted, "pin": pin_gap, "contract_gap_active": True,
+                                           "e02_product_revisions": [*revisions, product]}
+                                for sha in history[history.index(boundary):]:
+                                    result[sha] = adopted
     return result
 
 
@@ -395,7 +413,7 @@ def historical_declared_pins(target, history, public_history):
     if not isinstance(boundaries, list) or not boundaries:
         raise Blocked("Invalid historical pin boundaries")
     pairs = list(boundaries)
-    for name in ("e02", "e03", "e04", "e05", "int02", "int01", "int03"):
+    for name in ("e02", "e03", "e04", "e05", "int02", "int01", "int03", "contract_gap"):
         if f"{name}_from" in target:
             pairs.append([target[f"{name}_from"], target.get(f"{name}_pin")])
     previous = -1
@@ -814,7 +832,8 @@ def verify(repo, sha, target, suite, token):
                      or args is e05_command or args is int02_command
                      or args is int01_command or args is int03_command) and product_roots else env),
             test_counts=counts if args[1:3] == ["-m", "unittest"] else None,
-            expected_tests=(9 if args is regression_command else 8 if args is e02_command
+            expected_tests=(9 if args is regression_command
+                            else (11 if target.get("contract_gap_active") else 8) if args is e02_command
                             else 21 if args is e03_command or args is e04_command
                             else 23 if args is e05_command else 6 if args is int02_command
                             else 12 if args is int01_command else 18 if args is int03_command else None),
@@ -920,6 +939,9 @@ def main():
                 raise Blocked("Incomplete INT-01 adoption configuration")
             if repo == "english-content" and not {"int03_from", "int03_pin"}.issubset(target):
                 raise Blocked("Incomplete INT-03 adoption configuration")
+            if repo == "english-content" and not {
+                    "contract_gap_from", "contract_gap_pin", "contract_gap_product_revision"}.issubset(target):
+                raise Blocked("Incomplete CONTENT-CONTRACT-GAP-01 adoption configuration")
             history = api.history(repo, target)
             head = history[-1]
             current_target = revision_targets(target, history)[head]

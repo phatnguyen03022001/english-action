@@ -36,6 +36,9 @@
       "int01_pin": "0d0742fa95e466e88d7f17ee0762bd1204c7ca09",
       "int03_from": "fb859907e907878746e6fd881371252ce3343a5f",
       "int03_pin": "77da125958c23c7e2d02b77773d2b6ec4b327076",
+      "contract_gap_from": "cc8d10fce1fef49e42959895bcfbe76d04be5b64",
+      "contract_gap_pin": "d34ac39e173a15c8858dd3673ba89b3085bea681",
+      "contract_gap_product_revision": "e89dfaf53c5ccd4fb9a06e78c5aa15da51378a2a",
       "historical_pins": [
         ["4e72321f5ab6b96f621925a8195ac69a550cfe6b", "c36ba2180346bdb7475154820332c5d04b941456"],
         ["830beabc80e7c5c7fda05c6b3ec673cf89ad0e76", "dbc99e56ec3e415629313c0d151db88bb58f9a20"],
