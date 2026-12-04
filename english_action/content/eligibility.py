@@ -1,10 +1,12 @@
 """Bounded N2-06 authoring-time eligibility; not a publisher or learner grader.
 
-The private caller supplies persisted Spawn state and independently authenticated
-QA, source, rights, policy and dependency verifiers. JSON labels are not authority.
+The private caller supplies persisted Spawn state or an authenticated Factory
+snapshot, and independent QA, source, rights, policy and dependency verifiers.
+JSON labels and mechanical projection are not authority.
 """
 from copy import deepcopy
 from datetime import datetime, timezone
+import re
 from typing import Callable
 
 from .spawn import _hash, _n2_correction_rounds, prepare_text_review, validate_content
@@ -54,7 +56,6 @@ def assess_n2_cloze(state: dict, batch: dict, candidate_id: str, *,
     QA verifier authenticates a separate meaningful evaluation (blind optional),
     not merely a JSON record claiming independence. ELIGIBLE is not publication permission.
     """
-    reasons: list[str] = []
     binding = {"candidateId": candidate_id, "recipe": "N2-06", "useScope": _USE}
     try:
         handoff = prepare_text_review(state, batch, candidate_id)
@@ -66,19 +67,151 @@ def assess_n2_cloze(state: dict, batch: dict, candidate_id: str, *,
                        sourceRef=item["sourceRef"], sourceRevision=item["sourceRevision"],
                        blindPacketDigest=_hash(packet))
     except (KeyError, TypeError, ValueError):
-        return {"outcome": "HOLD", "reasons": ["SNAPSHOT_INVALID"], "binding": binding,
-                "consumerSnapshot": None, "qaRunId": None, "evidenceIds": []}
+        return _invalid_snapshot(binding)
+    try:
+        corrections, _ = _n2_correction_rounds(state.get("history", []), item["sourceRef"])
+    except (ValueError, TypeError):
+        corrections = None
+    return _assess_n2(item, packet, binding, corrections, qa_run=qa_run, claims=claims,
+                      rights=rights, policy=policy, dependencies=dependencies,
+                      verify_qa=verify_qa, verify_generation=verify_generation,
+                      verify_closure=verify_closure, verify_claim=verify_claim,
+                      verify_rights=verify_rights, verify_policy=verify_policy,
+                      verify_dependency=verify_dependency)
+
+
+def _invalid_snapshot(binding: dict) -> dict:
+    return {"outcome": "HOLD", "reasons": ["SNAPSHOT_INVALID"], "binding": binding,
+            "consumerSnapshot": None, "qaRunId": None, "evidenceIds": []}
+
+
+def prepare_factory_n2_review(snapshot: dict, *, verify_snapshot: Callable | None = None) -> dict:
+    """Project a trusted private Factory snapshot, not a synthetic Spawn history.
+
+    The verifier must independently resolve the exact current artifact, lineage,
+    objective and dependency bindings. It authenticates those bytes, NOT generation,
+    QA, claims, rights or eligibility. The caller supplies those separate proofs.
+    sourceRevision for Factory means the actual family revision, not a Spawn seed.
+    """
+    snapshot = deepcopy(snapshot)
+    if not isinstance(snapshot, dict) or not _trusted(verify_snapshot, snapshot=deepcopy(snapshot)):
+        raise ValueError("FACTORY_SNAPSHOT_UNVERIFIED")
+    revision = snapshot.get("candidateRevision")
+    rounds = snapshot.get("correctionRoundsUsed")
+    provenance = snapshot.get("provenance")
+    authority = snapshot.get("productAuthority")
+    policy_authority = snapshot.get("policyAuthority")
+    def text(value):
+        return isinstance(value, str) and bool(value.strip())
+    def hex_digest(value, size):
+        return isinstance(value, str) and re.fullmatch(f"[0-9a-f]{{{size}}}", value) is not None
+    if (not all(text(snapshot.get(k)) for k in ("candidateId", "sourceRef", "objective", "construct"))
+            or not hex_digest(snapshot.get("factoryCommit"), 40)
+            or not all(hex_digest(snapshot.get(k), 64) for k in ("snapshotDigest", "artifactDigest", "ledgerDigest"))
+            or not isinstance(authority, dict)
+            or not all(hex_digest(authority.get(k), 40) for k in ("commit", "recipeBlob", "objectiveBlob"))
+            or not isinstance(policy_authority, dict)
+            or policy_authority.get("commit") != authority["commit"]
+            or not all(hex_digest(policy_authority.get(k), 40) for k in ("editorialBlob", "decisionsBlob"))
+            or snapshot.get("recipe") != "N2-06" or snapshot.get("responseBranch") != "type_in"
+            or snapshot.get("role") != "practice"
+            or type(revision) is not int or revision < 1 or type(rounds) is not int or rounds != revision - 1
+            or not isinstance(provenance, dict)
+            or not isinstance(provenance.get("firstAuthor"), dict) or not provenance["firstAuthor"]
+            or not isinstance(provenance.get("currentAuthoring"), dict) or not provenance["currentAuthoring"]
+            or not isinstance(provenance.get("lineage"), list)
+            or len(provenance["lineage"]) != revision
+            or any(not isinstance(event, dict) or type(event.get("revision")) is not int
+                   or event["revision"] != n or not hex_digest(event.get("digest"), 64)
+                   for n, event in enumerate(provenance["lineage"], 1))
+            or any(b.get("previousDigest") != a["digest"]
+                   for a, b in zip(provenance["lineage"], provenance["lineage"][1:]))
+            or provenance["lineage"][-1]["digest"] != snapshot["snapshotDigest"]
+            or not isinstance(snapshot.get("difficulty"), dict)
+            or not isinstance(snapshot.get("responseConstraints"), list)
+            or not snapshot["responseConstraints"] or not all(text(x) for x in snapshot["responseConstraints"])
+            or not isinstance(snapshot.get("dependencies"), list) or not snapshot["dependencies"]
+            or any(not isinstance(dep, dict) or not text(dep.get("id"))
+                   or type(dep.get("revision")) is not int or dep["revision"] < 1
+                   or not hex_digest(dep.get("recordDigest"), 64) for dep in snapshot["dependencies"])
+            or len({dep["id"] for dep in snapshot["dependencies"]}) != len(snapshot["dependencies"])
+            or validate_content("N2-06", snapshot.get("content"))):
+        raise ValueError("FACTORY_SNAPSHOT_INVALID")
+    item = {"candidateId": snapshot["candidateId"], "recipe": "N2-06", "revision": revision,
+            "sourceRef": snapshot["sourceRef"], "sourceRevision": revision, "status": "HOLD",
+            "content": snapshot["content"], "contentHash": _hash(snapshot["content"]),
+            "provenance": provenance, "factoryBindingDigest": _hash(snapshot)}
+    packet = {"candidateId": item["candidateId"], "recipe": "N2-06", "sourceRef": item["sourceRef"],
+              "sourceRevision": revision, "candidateRevision": revision, "contentHash": item["contentHash"],
+              "objective": snapshot["objective"], "construct": snapshot["construct"],
+              "responseBranch": "type_in", "responseConstraints": snapshot["responseConstraints"],
+              "stimulus": {key: item["content"][key] for key in ("context", "prompt")},
+              "factoryBindingDigest": item["factoryBindingDigest"], "role": snapshot["role"],
+              "productAuthority": authority, "policyAuthority": policy_authority}
+    binding = {"candidateId": item["candidateId"], "recipe": "N2-06", "useScope": _USE,
+               "candidateRevision": revision, "contentHash": item["contentHash"],
+               "sourceRef": item["sourceRef"], "sourceRevision": revision,
+               "blindPacketDigest": _hash(packet), "factoryBindingDigest": item["factoryBindingDigest"],
+               "correctionRoundsUsed": rounds,
+               **{k: snapshot[k] for k in ("snapshotDigest", "factoryCommit", "artifactDigest", "ledgerDigest",
+                                           "productAuthority", "policyAuthority", "role")}}
+    return {"candidate": item, "blindPacket": packet, "binding": binding,
+            "claimDigests": _claim_digests(item, packet), "dependencies": snapshot["dependencies"]}
+
+
+def assess_factory_n2_cloze(snapshot: dict, *, verify_snapshot: Callable | None = None,
+                            **evidence) -> dict:
+    """Run existing eligibility gates on an authenticated practice-only N2 draft.
+
+    Dependency membership is fixed by the authenticated snapshot, never an
+    evidence argument. A positive test with synthetic callbacks is not production proof.
+    """
+    try:
+        handoff = prepare_factory_n2_review(snapshot, verify_snapshot=verify_snapshot)
+        if "dependencies" in evidence:
+            raise ValueError("FACTORY_DEPENDENCIES_NOT_OVERRIDABLE")
+    except (KeyError, TypeError, ValueError):
+        candidate_id = snapshot.get("candidateId") if isinstance(snapshot, dict) else None
+        return _invalid_snapshot({"candidateId": candidate_id, "recipe": "N2-06", "useScope": _USE})
+    result = _assess_n2(handoff["candidate"], handoff["blindPacket"], handoff["binding"],
+                        handoff["binding"]["correctionRoundsUsed"],
+                        dependencies=handoff["dependencies"], **evidence)
+    if (not _trusted(verify_snapshot, snapshot=deepcopy(snapshot))
+            or _hash(snapshot) != handoff["candidate"]["factoryBindingDigest"]):
+        return _invalid_snapshot({"candidateId": snapshot.get("candidateId"),
+                                  "recipe": "N2-06", "useScope": _USE})
+    return result
+
+
+def _claim_digests(item: dict, packet: dict) -> dict:
+    return {**{"/content/" + field: _hash(item["content"][field]) for field in _FIELDS},
+            "/objective": _hash(packet["objective"]), "/construct": _hash(packet["construct"]),
+            "/responseConditions": _hash([packet["responseBranch"], packet["responseConstraints"]])}
+
+
+def _assess_n2(item: dict, packet: dict, binding: dict, corrections: int | None, *,
+               qa_run=None, claims=None, rights=None, policy=None, dependencies=None,
+               verify_qa=None, verify_generation=None, verify_closure=None,
+               verify_claim=None, verify_rights=None, verify_policy=None, verify_dependency=None) -> dict:
+    candidate_id = binding["candidateId"]
+    factory = "factoryBindingDigest" in binding
+    def exact_factory_evidence(record):
+        return not factory or (record.get("factoryBindingDigest") == binding["factoryBindingDigest"]
+                               and record.get("candidateId") == candidate_id
+                               and record.get("sourceRevision") == binding["sourceRevision"])
+    reasons: list[str] = []
     if validate_content("N2-06", item["content"]):
         return {"outcome": "REJECTED", "reasons": ["CONTENT_STRUCTURALLY_INVALID"],
                 "binding": binding, "consumerSnapshot": None, "qaRunId": None, "evidenceIds": []}
-    try:
-        corrections, _ = _n2_correction_rounds(state.get("history", []), item["sourceRef"])
+    if corrections is None:
+        reasons.append("CORRECTION_LINEAGE_UNVERIFIED")
+    else:
         binding["correctionRoundsUsed"] = corrections
         if corrections > 2:
             reasons.append("CORRECTION_ROUND_LIMIT")
-    except (ValueError, TypeError):
-        reasons.append("CORRECTION_LINEAGE_UNVERIFIED")
-    if (item.get("provenance", {}).get("mode") != "real_ai"
+    # Historical Spawn still requires real_ai. Factory preserves the original
+    # authoring metadata verbatim; only an external verifier may authenticate it.
+    if ((not factory and item.get("provenance", {}).get("mode") != "real_ai")
             or not _trusted(verify_generation, candidate=item, binding=binding)):
         reasons.append("GENERATOR_PROVENANCE_UNVERIFIED")
 
@@ -87,6 +220,7 @@ def assess_n2_cloze(state: dict, batch: dict, candidate_id: str, *,
             or not policy_version or policy.get("recipe") != "N2-06"
             or policy.get("useScope") != _USE or policy.get("objective") != packet["objective"]
             or policy.get("status") != "active"
+            or (factory and policy.get("authority") != binding["policyAuthority"])
             or not _trusted(verify_policy, policy=policy, binding=binding)):
         reasons.append("POLICY_UNVERIFIED")
     binding["policyVersion"] = policy_version
@@ -126,7 +260,8 @@ def assess_n2_cloze(state: dict, batch: dict, candidate_id: str, *,
                 and comparison.get("alternatives") == item["content"]["alternatives"]
                 and isinstance(comparison.get("reasoning"), str)
                 and bool(comparison["reasoning"].strip()))
-        valid = (qa_run.get("candidateId") == candidate_id
+        valid = (exact_factory_evidence(qa_run)
+                 and qa_run.get("candidateId") == candidate_id
                  and qa_run.get("candidateRevision") == item["revision"]
                  and qa_run.get("contentHash") == item["contentHash"]
                  and qa_run.get("blindPacketDigest") == _hash(packet)
@@ -143,10 +278,7 @@ def assess_n2_cloze(state: dict, batch: dict, candidate_id: str, *,
     binding["qaRunId"] = qa_id
 
     now = datetime.now(timezone.utc)
-    expected = {"/content/" + field: _hash(item["content"][field]) for field in _FIELDS}
-    expected.update({"/objective": _hash(packet["objective"]),
-                     "/construct": _hash(packet["construct"]),
-                     "/responseConditions": _hash([packet["responseBranch"], packet["responseConstraints"]])})
+    expected = _claim_digests(item, packet)
     covered = set()
     evidence_ids = []
     if isinstance(claims, list):
@@ -154,7 +286,8 @@ def assess_n2_cloze(state: dict, batch: dict, candidate_id: str, *,
             if not isinstance(ev, dict):
                 continue
             path = ev.get("fieldPath")
-            if (path not in expected or path in covered
+            if (not exact_factory_evidence(ev)
+                    or path not in expected or path in covered
                     or ev.get("valueDigest") != expected[path]
                     or ev.get("candidateRevision") != item["revision"]
                     or ev.get("contentHash") != item["contentHash"]
@@ -170,7 +303,8 @@ def assess_n2_cloze(state: dict, batch: dict, candidate_id: str, *,
     if covered != set(expected) or len(set(evidence_ids)) != len(evidence_ids):
         reasons.append("CLAIM_EVIDENCE_INCOMPLETE")
 
-    if (not isinstance(rights, dict) or rights.get("status") != "redistributable"
+    if (not isinstance(rights, dict) or not exact_factory_evidence(rights)
+            or rights.get("status") != "redistributable"
             or rights.get("candidateId") != candidate_id
             or rights.get("candidateRevision") != item["revision"]
             or rights.get("contentHash") != item["contentHash"]
@@ -214,6 +348,36 @@ def assess_n2_cloze(state: dict, batch: dict, candidate_id: str, *,
 
 def record_n2_decision(state: dict, decision_id: str, assessment: dict) -> tuple[dict, dict]:
     """Append-only, conflict-aware QA decision history; no promotion/publication."""
+    def current(binding):
+        if not isinstance(binding, dict) or "factoryBindingDigest" in binding:
+            return False
+        candidate = state.get("candidates", {}).get(binding.get("candidateId"))
+        return (isinstance(candidate, dict)
+                and candidate.get("revision") == binding.get("candidateRevision")
+                and candidate.get("contentHash") == binding.get("contentHash")
+                and candidate.get("sourceRevision") == binding.get("sourceRevision")
+                and candidate.get("status") == "HOLD")
+    return _record_n2_decision(state, decision_id, assessment, current)
+
+
+def record_factory_n2_decision(state: dict, decision_id: str, snapshot: dict, *,
+                               verify_snapshot: Callable | None = None, **evidence) -> tuple[dict, dict]:
+    """Reassess the authenticated current Factory revision before recording.
+
+    No fabricated Spawn candidates or history, no mutation of source snapshots,
+    and no acceptance of caller-supplied eligibility assertions.
+    """
+    assessment = assess_factory_n2_cloze(snapshot, verify_snapshot=verify_snapshot, **evidence)
+    if "factoryBindingDigest" not in assessment["binding"]:
+        return state, {"status": "conflict", "code": "DECISION_REVISION_STALE"}
+    updated, receipt = _record_n2_decision(state, decision_id, assessment,
+                                            lambda binding: binding == assessment["binding"])
+    if receipt["status"] == "recorded":
+        updated["qualityDecisionHistory"][-1]["recordedAt"] = datetime.now(timezone.utc).isoformat()
+    return updated, receipt
+
+
+def _record_n2_decision(state: dict, decision_id: str, assessment: dict, current: Callable) -> tuple[dict, dict]:
     if not isinstance(decision_id, str) or not decision_id or len(decision_id) > 128:
         raise ValueError("INVALID_DECISION_ID")
     if assessment.get("outcome") not in ("ELIGIBLE", "HOLD", "REJECTED"):
@@ -226,12 +390,7 @@ def record_n2_decision(state: dict, decision_id: str, assessment: dict) -> tuple
             return state, {"status": "conflict", "code": "DECISION_ID_CONFLICT"}
         return state, {"status": "replayed", "decisionId": decision_id, "digest": proof}
     binding = assessment.get("binding")
-    candidate = state.get("candidates", {}).get(binding.get("candidateId")) if isinstance(binding, dict) else None
-    if (not isinstance(candidate, dict)
-            or candidate.get("revision") != binding.get("candidateRevision")
-            or candidate.get("contentHash") != binding.get("contentHash")
-            or candidate.get("sourceRevision") != binding.get("sourceRevision")
-            or candidate.get("status") != "HOLD"):
+    if not current(binding):
         return state, {"status": "conflict", "code": "DECISION_REVISION_STALE"}
     consumer = assessment.get("consumerSnapshot")
     if ((assessment["outcome"] == "ELIGIBLE"

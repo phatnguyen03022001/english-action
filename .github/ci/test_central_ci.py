@@ -543,6 +543,36 @@ class RecoveryTests(unittest.TestCase):
             self.api.hist, {entry["pin"] for entry in targets.values()})
         self.assertEqual(declared, {sha: entry["pin"] for sha, entry in targets.items()})
 
+    def test_factory_eligibility_pin_preserves_all_historical_authorities(self):
+        self.contract_gap_target()
+        before = ci.revision_targets(self.target, self.api.hist)
+        adoption = self.api.hist[-1]
+        self.target.update(eligibility_from=adoption, eligibility_pin="d" * 40,
+                           eligibility_product_revision="e" * 40)
+        targets = ci.revision_targets(self.target, self.api.hist)
+        for sha in self.api.hist[:-1]:
+            self.assertEqual(targets[sha]["pin"], before[sha]["pin"])
+            self.assertEqual(targets[sha].get("e02_product_revisions"), before[sha].get("e02_product_revisions"))
+            self.assertFalse(targets[sha].get("eligibility_active", False))
+        self.assertEqual(targets[adoption]["pin"], "d" * 40)
+        self.assertTrue(targets[adoption]["eligibility_active"])
+        self.assertEqual(targets[adoption]["e02_product_revisions"],
+                         [*before[adoption]["e02_product_revisions"], "e" * 40])
+        declared = ci.historical_declared_pins(
+            {**self.target, "historical_pins": [[self.api.hist[0], self.target["pin"]]]},
+            self.api.hist, {entry["pin"] for entry in targets.values()})
+        self.assertEqual(declared, {sha: entry["pin"] for sha, entry in targets.items()})
+        for change in ({"eligibility_from": "1" * 40}, {"eligibility_from": "9" * 40},
+                       {"eligibility_pin": "invalid"}, {"eligibility_pin": self.target["contract_gap_pin"]},
+                       {"eligibility_product_revision": "short"}, {"eligibility_product_revision": "c" * 40}):
+            with self.subTest(change=change), self.assertRaises(ci.Blocked):
+                ci.revision_targets({**self.target, **change}, self.api.hist)
+        for field in ("eligibility_from", "eligibility_pin", "eligibility_product_revision", "contract_gap_from"):
+            invalid = dict(self.target)
+            del invalid[field]
+            with self.subTest(field=field), self.assertRaises(ci.Blocked):
+                ci.revision_targets(invalid, self.api.hist)
+
     def test_contract_gap_unverified_new_product_revision_blocks_execution(self):
         self.contract_gap_target()
         for product_history, expected in ((["b" * 40], "BLOCKED"),
@@ -1555,6 +1585,53 @@ class IsolationTests(unittest.TestCase):
                     self.assertNotIn("private", output.getvalue())
                     self.assertIn(("english-action", target["pin"]),
                                   [call.args[:2] for call in checked.call_args_list])
+
+    def test_eligibility_adoption_requires_private_adapter_and_exact_regression(self):
+        target = {"pin": "b" * 40, "e02_active": True, "contract_gap_active": True,
+                  "eligibility_active": True, "e02_product_revisions": ["d" * 40]}
+        for mode in ("pass", "missing-adapter", "missing-public-test", "missing-private-test", "denied"):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as tmp, \
+                    patch.dict(os.environ, {"RUNNER_TEMP": tmp, "GITHUB_SHA": "c" * 40,
+                                            "CENTRAL_CI_TOKEN": "never-pass"}):
+                roots = {}
+                def checkout(repo, sha, path, token=None):
+                    if repo == "english":
+                        path.mkdir()
+                        roots[sha] = str(path)
+                        return
+                    self.synthetic_content_checkout(repo, sha, path, token)
+                    if repo == "english-action":
+                        if mode != "missing-public-test":
+                            (path / "tests/test_factory_n2_eligibility.py").touch()
+                    else:
+                        integration = path / "tests/integration"
+                        integration.mkdir(parents=True)
+                        for name in ("foundation_authority.py", "test_foundation_recipe_authority.py"):
+                            (integration / name).touch()
+                        if mode != "missing-private-test":
+                            (integration / "test_factory_n2_eligibility.py").touch()
+                        if mode != "missing-adapter":
+                            (path / "tools").mkdir()
+                            (path / "tools/factory_n2_eligibility.py").touch()
+                calls = []
+                def execute(args, cwd, **kw):
+                    if "test_factory_n2_eligibility.py" in args:
+                        calls.append(kw["expected_tests"])
+                        self.assertEqual(json.loads(kw["env"]["ENGLISH_PRODUCT_AUTHORITY_ROOTS"]), roots)
+                        self.assertNotIn("CENTRAL_CI_TOKEN", kw["env"])
+                        return mode != "denied"
+                    return True
+                with patch.object(ci, "checkout", side_effect=checkout), \
+                        patch.object(ci, "command", side_effect=execute), \
+                        contextlib.redirect_stdout(io.StringIO()):
+                    if mode.startswith("missing"):
+                        with self.assertRaises(ci.Blocked):
+                            ci.verify("english-content", "a" * 40, target, "content-quality", "secret")
+                        self.assertEqual(calls, [])
+                    else:
+                        self.assertEqual(ci.verify("english-content", "a" * 40, target, "content-quality", "secret"),
+                                         "FAIL" if mode == "denied" else "PASS")
+                        self.assertEqual(calls, [6])
 
     def test_e04_explicit_actual_schema_regression_is_required_and_isolated(self):
         target = {"pin": "8" * 40, "e02_active": True, "e03_active": True,

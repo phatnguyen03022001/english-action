@@ -243,6 +243,10 @@ def revision_targets(target, history):
     int01_fields = {"int01_from", "int01_pin"}
     int03_fields = {"int03_from", "int03_pin"}
     gap_fields = {"contract_gap_from", "contract_gap_pin", "contract_gap_product_revision"}
+    eligibility_fields = {"eligibility_from", "eligibility_pin", "eligibility_product_revision"}
+    if eligibility_fields.intersection(target):
+        if not eligibility_fields.issubset(target) or not gap_fields.issubset(target):
+            raise Blocked("Incomplete CONTENT-ELIGIBILITY-01 adoption configuration")
     if gap_fields.intersection(target):
         if not gap_fields.issubset(target):
             raise Blocked("Incomplete CONTENT-CONTRACT-GAP-01 adoption configuration")
@@ -354,6 +358,17 @@ def revision_targets(target, history):
                                            "e02_product_revisions": [*revisions, product]}
                                 for sha in history[history.index(boundary):]:
                                     result[sha] = adopted
+    if eligibility_fields.issubset(target):
+        boundary = valid_sha(target["eligibility_from"])
+        pin_eligibility = valid_sha(target["eligibility_pin"])
+        product_eligibility = valid_sha(target["eligibility_product_revision"])
+        if (boundary not in history or history.index(boundary) <= history.index(target["contract_gap_from"])
+                or pin_eligibility == target["contract_gap_pin"]
+                or product_eligibility in result[boundary]["e02_product_revisions"]):
+            raise Blocked("Eligibility adoption SHA or pin invalid for verified main history")
+        for sha in history[history.index(boundary):]:
+            result[sha] = {**result[sha], "pin": pin_eligibility, "eligibility_active": True,
+                           "e02_product_revisions": [*result[sha]["e02_product_revisions"], product_eligibility]}
     return result
 
 
@@ -413,7 +428,7 @@ def historical_declared_pins(target, history, public_history):
     if not isinstance(boundaries, list) or not boundaries:
         raise Blocked("Invalid historical pin boundaries")
     pairs = list(boundaries)
-    for name in ("e02", "e03", "e04", "e05", "int02", "int01", "int03", "contract_gap"):
+    for name in ("e02", "e03", "e04", "e05", "int02", "int01", "int03", "contract_gap", "eligibility"):
         if f"{name}_from" in target:
             pairs.append([target[f"{name}_from"], target.get(f"{name}_pin")])
     previous = -1
@@ -742,6 +757,12 @@ def verify(repo, sha, target, suite, token):
                 regression_path = integration / filename
                 if not regression_path.is_file() or regression_path.is_symlink():
                     raise Blocked("Required version-bound private integration unavailable; details redacted")
+            if target.get("eligibility_active"):
+                for path in (source / "tools" / "factory_n2_eligibility.py",
+                             integration / "test_factory_n2_eligibility.py",
+                             engine / "tests" / "test_factory_n2_eligibility.py"):
+                    if not path.is_file() or path.is_symlink() or path.parent.is_symlink():
+                        raise Blocked("Required eligibility implementation or regression unavailable; details redacted")
             for n, revision in enumerate(target["e02_product_revisions"]):
                 product = root / f"product-authority-{n}"
                 checkout("english", valid_sha(revision), product, token)
@@ -767,6 +788,7 @@ def verify(repo, sha, target, suite, token):
         int01_command = None
         int03_command = None
         private_command = None
+        eligibility_command = None
         if suite == "spec-validation":
             spec_command = [str(python), "-m", "english_action.english.spec_validate",
                             "--root", str(source)]
@@ -810,6 +832,10 @@ def verify(repo, sha, target, suite, token):
                 int03_command = [str(python), "-m", "unittest", "discover",
                                  "-s", "tests/integration", "-p", "test_canonical_answer_compatibility.py", "-v"]
                 commands.append(int03_command)
+            if repo == "english-content" and target.get("eligibility_active"):
+                eligibility_command = [str(python), "-m", "unittest", "discover",
+                                       "-s", "tests/integration", "-p", "test_factory_n2_eligibility.py", "-v"]
+                commands.append(eligibility_command)
             private_command = [str(python), "-m", "unittest", "discover",
                                "-s", "tests/integration", "-p", "test_*.py", "-v"]
             commands.append(private_command)
@@ -830,13 +856,15 @@ def verify(repo, sha, target, suite, token):
                  {**env, "ENGLISH_PRODUCT_AUTHORITY_ROOTS": json.dumps(product_roots)}
                  if (args is private_command or args is e02_command or args is e03_command
                      or args is e05_command or args is int02_command
-                     or args is int01_command or args is int03_command) and product_roots else env),
+                     or args is int01_command or args is int03_command
+                     or args is eligibility_command) and product_roots else env),
             test_counts=counts if args[1:3] == ["-m", "unittest"] else None,
             expected_tests=(9 if args is regression_command
-                            else (11 if target.get("contract_gap_active") else 8) if args is e02_command
+                            else (12 if target.get("eligibility_active") else 11 if target.get("contract_gap_active") else 8) if args is e02_command
                             else 21 if args is e03_command or args is e04_command
                             else 23 if args is e05_command else 6 if args is int02_command
-                            else 12 if args is int01_command else 18 if args is int03_command else None),
+                            else 12 if args is int01_command else 18 if args is int03_command
+                            else 6 if args is eligibility_command else None),
         ) for args in commands]
         if counts:
             print(json.dumps({"repository": f"{CONFIG['owner']}/{repo}",
