@@ -247,17 +247,7 @@ def _assess_bound(item, packet, binding, corrections, *, n2,
         comparison = qa_run.get("comparison")
         evaluation = qa_run.get("evaluation")
         if not n2:
-            evaluation = qa_run.get("evaluation")
-            checks = evaluation.get("checks") if isinstance(evaluation, dict) else None
-            qa_content_valid = (
-                isinstance(evaluation, dict) and evaluation.get("status") == "supported"
-                and evaluation.get("uncertain") is False
-                and evaluation.get("answerDigest") == _hash(item["content"]["answerSpec"])
-                and isinstance(evaluation.get("reasoning"), str) and bool(evaluation["reasoning"].strip())
-                and isinstance(checks, dict)
-                and all(isinstance(checks.get(k), str) and bool(checks[k].strip())
-                        for k in ("linguisticCorrectness", "answerCompleteness",
-                                  "vietnameseExplanation", "suitability")))
+            qa_content_valid = _foundation_qa(item, packet, evaluation, blind)
             solutions_valid = True
         else:
             proposed = [item["content"]["key"], *item["content"]["alternatives"]]
@@ -369,10 +359,104 @@ def _assess_bound(item, packet, binding, corrections, *, n2,
             "responseConstraints": deepcopy(packet["responseConstraints"]),
             "content": deepcopy(item["content"]),
         }
+        if not n2 and "family" in packet:
+            snapshot["family"] = deepcopy(packet["family"])
+            snapshot["familyEquivalenceVerified"] = True
+            snapshot["learnerExposureVerified"] = False
     return {"outcome": decision, "reasons": sorted(set(reasons)), "binding": binding,
             "qaRunId": qa_id, "evidenceIds": sorted(evidence_ids),
             "consumerSnapshot": snapshot}
 
+
+
+def _foundation_qa(item, packet, evaluation, blind=None):
+    """Require substantive, exact-revision judgments; never infer truth from a digest."""
+    answer = item["content"]["answerSpec"]["answer"]
+    core = item["content"]["item"]
+    def rationale(value):
+        return isinstance(value, str) and bool(value.strip()) and value.strip().lower() not in {
+            "pass", "passed", "ok", "supported", "correct", "yes", "true"}
+    def finding(value, expected):
+        return (isinstance(value, dict) and value.get("status") == "supported"
+                and value.get("observed") == expected and rationale(value.get("reason")))
+    if (not isinstance(evaluation, dict) or evaluation.get("status") != "supported"
+            or evaluation.get("uncertain") is not False or evaluation.get("unresolved") != []
+            or not rationale(evaluation.get("reasoning"))):
+        return False
+    checks = evaluation.get("checks")
+    if not isinstance(checks, dict):
+        return False
+    common = {"linguisticCorrectness": {"prompt":core["prompt"],"sources":core["sources"]},
+              "vietnameseExplanation": item["content"]["answerSpec"]["explanationVi"],
+              "suitability": {"objective":packet["objective"],"construct":packet["construct"],
+                              "knowledge":core["knowledgeBindings"],"role":packet["role"]},
+              "responseConditions": {"response":core["response"],
+                  "comparison":{k:answer[k] for k in ("normalization","spelling","wordCount",
+                      "ambiguity","optionReuse","minSelections","maxSelections","relationMode","reviewMode")
+                      if k in answer}}}
+    if not all(finding(checks.get(k), v) for k,v in common.items()):
+        return False
+    if "family" in packet:
+        if not finding(checks.get("familyEquivalence"), packet.get("family")):
+            return False
+    if answer.get("reviewMode") == "self_review":
+        # Examples are never an exhaustive key and a sample mismatch is not an error.
+        reviewed = {k:answer[k] for k in ("requirements","checklist","rubricRef",
+                     "reviewedExamples","limitations") if k in answer}
+        return ("solutions" not in evaluation and
+                finding(checks.get("openReview"), reviewed)
+                and finding(checks.get("permissibleFeedback"), "self_review_only"))
+    kind = answer["kind"]
+    if kind == "choice":
+        expected = [sorted(answer["correctKeys"])]
+    elif kind == "short_text":
+        expected = answer["acceptedValues"]
+    elif kind == "fill_blank":
+        # Current producer supports independent blanks only; contextual cross-blank
+        # alternatives must not silently be reduced to a Cartesian key.
+        if answer.get("ambiguity") != "none" or any(
+                v.get("contextAlternatives") for v in answer["blanks"].values()):
+            return False
+        expected = {k:v["acceptedValues"] for k,v in answer["blanks"].items()}
+    elif kind == "matching_ordering":
+        expected = [answer["sequence"], *answer.get("alternativeSequences", [])]
+    else:
+        return False
+    def canonical_solutions(value):
+        if isinstance(value, dict):
+            return {k:canonical_solutions(v) for k,v in value.items()}
+        if isinstance(value, list):
+            return sorted(_hash(v) for v in value)
+        return None
+    solutions = evaluation.get("solutions")
+    if (canonical_solutions(solutions) != canonical_solutions(expected)
+            or not finding(checks.get("answerCompleteness"), solutions)):
+        return False
+    individual = ([{"blank":k,"value":v} for k,values in expected.items() for v in values]
+                  if isinstance(expected,dict) else expected)
+    reviewed = evaluation.get("solutionFindings")
+    if (not isinstance(reviewed,list) or len(reviewed)!=len(individual)
+            or any(not isinstance(v,dict) or not rationale(v.get("reason")) or "solution" not in v
+                   for v in reviewed)
+            or sorted(_hash(v["solution"]) for v in reviewed)!=sorted(_hash(v) for v in individual)):
+        return False
+    # One meaningful keyed evaluation suffices. A supplied blind challenge
+    # must agree with it, not be ignored when it reveals an alternative.
+    if blind is not None and (not isinstance(blind, dict)
+            or blind.get("uncertain") is not False
+            or canonical_solutions(blind.get("solutions")) != canonical_solutions(expected)
+            or not rationale(blind.get("reasoning"))):
+        return False
+    if kind == "choice":
+        options = evaluation.get("optionFindings")
+        if not isinstance(options, dict) or set(options) != set(answer["options"]):
+            return False
+        for k,v in options.items():
+            if (not isinstance(v, dict) or v.get("option") != answer["options"][k]
+                    or v.get("valid") is not (k in answer["correctKeys"])
+                    or not rationale(v.get("reason"))):
+                return False
+    return True
 
 
 def _foundation_claim_digests(item, packet):
@@ -383,12 +467,13 @@ def _foundation_claim_digests(item, packet):
             **{"/content/answerSpec/answer/" + k: _hash(v) for k, v in answer["answer"].items()},
             "/content/answerSpec/explanationVi": _hash(answer["explanationVi"]),
             "/objective": _hash(packet["objective"]), "/construct": _hash(packet["construct"]),
-            "/responseConditions": _hash([packet["responseBranch"], packet["responseConstraints"]])}
+            "/responseConditions": _hash([packet["responseBranch"], packet["responseConstraints"]]),
+            **({"/family":_hash(packet["family"])} if "family" in packet else {})}
 
 
 def prepare_foundation_text_review(snapshot, *, verify_snapshot):
     """Review an independently authenticated current, validated producer output."""
-    from .foundation_text import TEXT_BRANCHES
+    from .foundation_text import TEXT_BRANCHES, independent_family_valid
     snapshot = deepcopy(snapshot)
     if not isinstance(snapshot, dict) or not _trusted(verify_snapshot, snapshot=deepcopy(snapshot)):
         raise ValueError("FACTORY_SNAPSHOT_UNVERIFIED")
@@ -397,7 +482,7 @@ def prepare_foundation_text_review(snapshot, *, verify_snapshot):
     if (digest != _hash({k: v for k, v in draft.items() if k != "snapshotDigest"})
             or draft["status"] != "HOLD" or draft["publicationEligible"] is not False
             or draft["validation"]["status"] != "PASS"
-            or draft["role"] != "practice"
+            or draft["role"] not in ("practice", "independent")
             or draft["correctionRoundsUsed"] != draft["revision"] - 1
             or not isinstance(draft["provenance"].get("currentAuthoring"), dict)):
         raise ValueError("FACTORY_SNAPSHOT_INVALID")
@@ -409,6 +494,9 @@ def prepare_foundation_text_review(snapshot, *, verify_snapshot):
             or snapshot["productAuthority"]["commit"] != core["objectiveRefs"][0]["productRef"]["sourceCommit"]
             or snapshot["policyAuthority"]["commit"] != snapshot["productAuthority"]["commit"]):
         raise ValueError("FACTORY_CONSTRUCT_MISMATCH")
+    if draft["role"] == "independent" and (draft.get("contractVersion") != "foundation-text/v2"
+            or not independent_family_valid(draft["recipe"], answer["answer"], draft.get("family"))):
+        raise ValueError("INDEPENDENT_FAMILY_INVALID")
     content = {"item": core, "answerSpec": answer}
     item = {"candidateId": draft["candidateId"], "recipe": draft["recipe"],
             "revision": draft["revision"], "sourceRef": core["provenance"]["sourceRef"],
@@ -425,8 +513,10 @@ def prepare_foundation_text_review(snapshot, *, verify_snapshot):
                            **{k: answer["answer"][k] for k in ("options", "tokens") if k in answer["answer"]}},
               "factoryBindingDigest": item["factoryBindingDigest"], "role": draft["role"],
               "productAuthority": snapshot["productAuthority"], "policyAuthority": snapshot["policyAuthority"]}
+    if "family" in draft:
+        packet["family"] = deepcopy(draft["family"])
     binding = {"candidateId": item["candidateId"], "recipe": item["recipe"],
-               "useScope": "foundation_text", "candidateRevision": item["revision"],
+               "useScope": "foundation_text_independent" if draft["role"] == "independent" else "foundation_text", "candidateRevision": item["revision"],
                "contentHash": item["contentHash"], "sourceRef": item["sourceRef"],
                "sourceRevision": item["sourceRevision"], "blindPacketDigest": _hash(packet),
                "factoryBindingDigest": item["factoryBindingDigest"],
@@ -448,6 +538,10 @@ def assess_foundation_text(snapshot, *, verify_snapshot=None, **evidence):
     result = _assess_bound(handoff["candidate"], handoff["blindPacket"], handoff["binding"],
                            handoff["binding"]["correctionRoundsUsed"], n2=False,
                            dependencies=handoff["dependencies"], **evidence)
+    if snapshot["draft"].get("contractVersion") != "foundation-text/v2":
+        result["outcome"] = "HOLD"
+        result["consumerSnapshot"] = None
+        result["reasons"] = sorted(set(result["reasons"] + ["LEGACY_CONTRACT_REQUIRES_REQUALIFICATION"]))
     if not _trusted(verify_snapshot, snapshot=deepcopy(snapshot)):
         return _invalid_snapshot({"useScope": "foundation_text"})
     return result

@@ -245,6 +245,11 @@ def revision_targets(target, history):
     gap_fields = {"contract_gap_from", "contract_gap_pin", "contract_gap_product_revision"}
     eligibility_fields = {"eligibility_from", "eligibility_pin", "eligibility_product_revision"}
     text_fields = {"text_foundation_from", "text_foundation_pin"}
+    audit_fields = {"text_foundation_audit_from", "text_foundation_audit_pin"}
+    if audit_fields.intersection(target):
+        if not audit_fields.issubset(target) or not text_fields.issubset(target):
+            raise Blocked("Incomplete text Foundation audit adoption configuration")
+
     if text_fields.intersection(target):
         if not text_fields.issubset(target) or not eligibility_fields.issubset(target):
             raise Blocked("Incomplete TEXT-FIRST-FOUNDATION adoption configuration")
@@ -382,6 +387,14 @@ def revision_targets(target, history):
             raise Blocked("Text Foundation adoption SHA or pin invalid for verified main history")
         for sha in history[history.index(boundary):]:
             result[sha] = {**result[sha], "pin": pin_text, "text_foundation_active": True}
+    if audit_fields.issubset(target):
+        boundary = valid_sha(target["text_foundation_audit_from"])
+        pin = valid_sha(target["text_foundation_audit_pin"])
+        if (boundary not in history or history.index(boundary) <= history.index(target["text_foundation_from"])
+                or pin == target["text_foundation_pin"]):
+            raise Blocked("Text Foundation audit adoption SHA or pin invalid")
+        for sha in history[history.index(boundary):]:
+            result[sha] = {**result[sha], "pin":pin, "text_foundation_audit_active":True}
     return result
 
 
@@ -441,7 +454,7 @@ def historical_declared_pins(target, history, public_history):
     if not isinstance(boundaries, list) or not boundaries:
         raise Blocked("Invalid historical pin boundaries")
     pairs = list(boundaries)
-    for name in ("e02", "e03", "e04", "e05", "int02", "int01", "int03", "contract_gap", "eligibility", "text_foundation"):
+    for name in ("e02", "e03", "e04", "e05", "int02", "int01", "int03", "contract_gap", "eligibility", "text_foundation", "text_foundation_audit"):
         if f"{name}_from" in target:
             pairs.append([target[f"{name}_from"], target.get(f"{name}_pin")])
     previous = -1

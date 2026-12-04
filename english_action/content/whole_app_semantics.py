@@ -139,6 +139,9 @@ def _response_check(record, state) -> None:
                 state.add("REVIEW_CHECKLIST_INVALID", record, "answer")
             ref = record["itemRef"]
             item = state.index.get((ref["targetKind"], ref["id"], ref["revision"]))
+            if answer.get("normalization") == "sentence_form" and (
+                    not isinstance(item,dict) or item.get("recipeCode")!="K4-32"):
+                state.add("NORMALIZATION_SCOPE_INVALID",record,"answer/normalization")
             check_bounded_word_count(record, state, item)
 
 

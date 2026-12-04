@@ -3,7 +3,7 @@
 Product authority and canonical ledger are independently resolved by the caller.
 Every draft remains HOLD until actual editorial and rights evidence is admitted.
 """
-from collections import Counter
+from collections import Counter, deque
 from copy import deepcopy
 from math import ceil
 
@@ -55,6 +55,12 @@ def compare_text_response(answer, response):
             normalize = str.casefold
         elif normalization == "trim_case_fold":
             normalize = lambda v: v.strip().casefold()
+        elif normalization == "sentence_form":
+            def normalize(v):
+                # Approved only for explicitly unassessed orthographic formatting:
+                # no punctuation stripping inside the sentence or spelling edits.
+                v = " ".join(v.split()).replace("’", "'").casefold()
+                return v[:-1].rstrip() if v.endswith(".") else v
         else:
             raise ValueError
         return normalize(value) in {normalize(v) for v in accepted}
@@ -94,7 +100,22 @@ def compare_text_response(answer, response):
     return {"status": "key_match" if matched else "key_mismatch"}
 
 
-def produce_text_cohort(briefs, *, ledger, lexical_schemas, schemas, authority):
+# Roles are for direct educational use only. Lexical entry identities, source
+# observations and evidence records remain technical references.
+_INSTRUCTIONAL = frozenset(("sns", "frm", "fam", "mrf", "ety", "top", "con", "col", "eqv", "rel", "mwe"))
+_ROLES = frozenset(("Required", "Strongly Recommended", "Receptive Exposure", "Optional Enrichment"))
+
+
+def independent_family_valid(recipe, answer, family):
+    return (isinstance(family, dict) and
+            all(isinstance(family.get(k), str) and family[k].strip()
+                for k in ("solutionFamily", "stimulusFamily"))
+            and family.get("conditions") == "unassisted_closed"
+            and answer.get("reviewMode") != "self_review"
+            and not (recipe == "N1-01" and answer.get("kind") == "fill_blank"))
+
+
+def produce_text_cohort(briefs, *, ledger, lexical_schemas, schemas, authority, historical=False):
     """Materialize exact revision-bound core/AnswerSpec drafts, never publish."""
     _require(state_valid(ledger) and validate_dataset(
         ledger["records"], lexical_schemas, publication=False, publication_issue_limit=0)["valid"],
@@ -107,6 +128,9 @@ def produce_text_cohort(briefs, *, ledger, lexical_schemas, schemas, authority):
         recipe, objective, response = b["recipe"], b["objective"], b["response"]
         kind, mode = response["interactionKind"], response["variant"]
         _require((recipe, kind) in TEXT_BRANCHES and mode in _VARIANTS[kind], "DEFERRED_BRANCH")
+        _require(b["answer"].get("normalization") != "sentence_form" or
+                 (recipe=="K4-32" and kind=="short_text" and b["answer"].get("reviewMode")!="self_review"),
+                 "NORMALIZATION_SCOPE_INVALID")
         _require(objective in authority.objectives and
                  (recipe, kind) in authority.objectives[objective].supported and
                  (recipe, kind) not in authority.objectives[objective].incompatible, "OBJECTIVE_MISMATCH")
@@ -120,8 +144,10 @@ def produce_text_cohort(briefs, *, ledger, lexical_schemas, schemas, authority):
             _require(b[key] not in ids, "DUPLICATE_COHORT_ID")
             ids.add(b[key])
         _require(isinstance(b["knowledge"], list) and bool(b["knowledge"]), "EMPTY_KNOWLEDGE")
-        bindings, seen = [], set()
-        for dep in b["knowledge"]:
+        _require(historical or b["role"] != "independent" or
+                 independent_family_valid(recipe, b["answer"], b.get("family")), "INDEPENDENT_FAMILY_INVALID")
+        bindings, seen, closure = [], set(), []
+        for dep in [*b["knowledge"], *([] if historical else b.get("technicalDependencies", []))]:
             identifier = dep["id"]
             target = index.get(identifier)
             _require(target is not None and identifier not in seen
@@ -129,9 +155,14 @@ def produce_text_cohort(briefs, *, ledger, lexical_schemas, schemas, authority):
                      and target["revision"] == dep["revision"] and _hash(target) == dep["recordDigest"],
                      "STALE_KNOWLEDGE_BINDING")
             seen.add(identifier)
-            bindings.append({"ref": {"scope": "canonical", "targetKind": identifier.split("_",1)[0],
-                                     "id": identifier, "revision": dep["revision"]},
-                             "recordDigest": dep["recordDigest"], "role": dep["role"]})
+            prefix = identifier.split("_",1)[0]
+            ref = {"scope": "canonical", "targetKind": prefix, "id": identifier, "revision": dep["revision"]}
+            entry = {"ref": ref, "recordDigest": dep["recordDigest"]}
+            direct = historical or (dep in b["knowledge"] and prefix in _INSTRUCTIONAL)
+            if direct:
+                _require(dep.get("role") in _ROLES, "INSTRUCTIONAL_ROLE_INVALID")
+                bindings.append({**entry, "role": dep["role"]})
+            closure.append({**entry, **({"role": dep["role"]} if direct else {})})
         # Include every canonical dependency of an instructional root, including
         # nested evidence links. Only roots carry direct instructional roles.
         def references(value):
@@ -151,9 +182,14 @@ def produce_text_cohort(briefs, *, ledger, lexical_schemas, schemas, authority):
                 _require(target.get("lifecycleStatus") == "active", "INACTIVE_KNOWLEDGE_CLOSURE")
                 seen.add(target_id)
                 pending.append(target_id)
-                bindings.append({"ref": {"scope": "canonical", "targetKind": target_id.split("_",1)[0],
-                                         "id": target_id, "revision": target["revision"]},
-                                 "recordDigest": _hash(target), "role": "Optional Enrichment"})
+                entry = {"ref": {"scope": "canonical", "targetKind": target_id.split("_",1)[0],
+                                 "id": target_id, "revision": target["revision"]},
+                         "recordDigest": _hash(target)}
+                if historical:
+                    entry["role"] = "Optional Enrichment"
+                    bindings.append(entry)
+                closure.append(entry)
+        _require(bool(bindings), "EMPTY_INSTRUCTIONAL_KNOWLEDGE")
         rev, provenance = b["revision"], {"sourceRef": b["sourceRef"]}
         item = {"kind": "foundation_item", "schemaVersion": 1, "id": b["itemId"], "revision": rev,
                 "lifecycle": {"state": "current"}, "provenance": provenance,
@@ -165,7 +201,9 @@ def produce_text_cohort(briefs, *, ledger, lexical_schemas, schemas, authority):
                     "owner": "english", "sourcePath": authority.objective_path,
                     "sourceCommit": authority.source_commit, "locator": objective}}],
                 "knowledgeOperation": b["construct"], "knowledgeBindings": bindings,
-                "dependencies": [d["ref"] for d in bindings]}
+                "dependencies": [d["ref"] for d in closure]}
+        if not historical:
+            item["knowledgeBindingVersion"] = 2
         spec = {"kind": "answer_spec", "schemaVersion": 1, "id": b["answerId"], "revision": rev,
                 "itemRef": {"scope": "canonical", "targetKind": "foundation_item",
                             "id": b["itemId"], "revision": rev},
@@ -178,27 +216,107 @@ def produce_text_cohort(briefs, *, ledger, lexical_schemas, schemas, authority):
                  "objective": objective, "construct": b["construct"], "role": b["role"],
                  "records": [item, spec], "provenance": b["provenance"],
                  "dependencies": [{"id": x["ref"]["id"], "revision": x["ref"]["revision"],
-                                   "recordDigest": x["recordDigest"], "role": x["role"]} for x in bindings],
+                                   "recordDigest": x["recordDigest"],
+                                   **({"role":x["role"]} if "role" in x else {})} for x in closure],
                  "correctionRoundsUsed": b["correctionRoundsUsed"], "validation": validation,
                  "status": "HOLD", "publicationEligible": False}
+        if not historical:
+            draft["contractVersion"] = "foundation-text/v2"
+            if "family" in b:
+                draft["family"] = deepcopy(b["family"])
         draft["snapshotDigest"] = _hash(draft)
         drafts.append(draft)
     return drafts
 
 
-def allocate_demand(pools):
-    """Minimum family slots; reuse only distinct admitted, unexposed identities.
+def group_exposure_families(admitted_families):
+    """Group independently admitted family equivalences, including transitive overlap.
 
-    Caller resolves evidence and curriculum membership. No assumed yield or reserve.
+    This is capacity accounting, not a semantic equivalence classifier. Input
+    must already be use-eligible and group membership independently reviewed.
+    Unknown grouping cannot contribute supply.
     """
-    used, results = set(), []
+    parent, seen = {}, {}
+    def root(key):
+        while parent[key] != key:
+            parent[key] = parent[parent[key]]
+            key = parent[key]
+        return key
+    for row in admitted_families:
+        fid = row["familyId"]
+        _require(isinstance(fid,str) and fid and fid not in parent, "FAMILY_ID_CONFLICT")
+        parent[fid] = fid
+        for field in ("solutionFamily","stimulusFamily"):
+            value = row[field]
+            _require(isinstance(value,str) and value.strip(), "FAMILY_EQUIVALENCE_UNVERIFIED")
+            key=(field,value)
+            if key in seen:
+                a,b=sorted((root(fid),root(seen[key])))
+                parent[b]=a
+            else:
+                seen[key]=fid
+    return {key:root(key) for key in sorted(parent)}
+
+
+def allocate_demand(pools, *, capacity_groups=None):
+    """Maximum compatible reusable capacity, with deterministic priority tie-breaks.
+
+    Input eligibleFamilyIds are independently admitted *capacity* identities,
+    not item IDs, and already filtered for role, rights, exposure and scheduling.
+    Optional trusted capacity_groups maps equivalent item/family IDs to their
+    shared solution/stimulus exposure component. Missing mappings are excluded.
+    """
+    limits, options, priorities = {}, {}, {}
     for pool in pools:
-        demand, per_family = pool["opportunities"], pool["opportunitiesPerFamily"]
-        _require(type(demand) is int and demand >= 0 and type(per_family) is int and per_family > 0,
-                 "INVALID_DEMAND")
-        slots = ceil(demand / per_family)
-        available = sorted(set(pool["eligibleFamilyIds"]) - used)[:slots]
-        used.update(available)
-        results.append({"pool": pool["pool"], "targetFamilies": slots,
-                        "reusedFamilyIds": available, "missingFamilies": slots-len(available)})
-    return results
+        name, demand, per_family = pool["pool"], pool["opportunities"], pool["opportunitiesPerFamily"]
+        _require(isinstance(name, str) and name and name not in limits
+                 and type(demand) is int and demand >= 0
+                 and type(per_family) is int and per_family > 0
+                 and (pool.get("role") != "independent" or per_family == 1), "INVALID_DEMAND")
+        priority = pool.get("priority", 0)
+        _require(type(priority) is int, "INVALID_PRIORITY")
+        priorities[name] = priority
+        ids = pool["eligibleFamilyIds"]
+        _require(isinstance(ids, list) and all(isinstance(v, str) and v for v in ids), "INVALID_SUPPLY")
+        limits[name] = ceil(demand / per_family)
+        options[name] = sorted(set(ids if capacity_groups is None else
+                                   (capacity_groups[v] for v in ids if v in capacity_groups)))
+    # Capacitated bipartite augmenting paths. Reassignment preserves already
+    # allocated slots in earlier (higher priority) pools, so no greedy shortfall.
+    owner = {}
+    assigned = {name: set() for name in limits}
+    for start in sorted(limits, key=lambda n: (priorities[n], n)):
+        while len(assigned[start]) < limits[start]:
+            pending, visited, parent = deque([start]), {start}, {}
+            seen_families = set()
+            free = None
+            while pending and free is None:
+                pool = pending.popleft()
+                for family in options[pool]:
+                    if family in seen_families or owner.get(family) == pool:
+                        continue
+                    seen_families.add(family)
+                    parent[family] = pool
+                    previous = owner.get(family)
+                    if previous is None:
+                        free = family
+                        break
+                    if previous not in visited:
+                        visited.add(previous)
+                        parent[previous] = family
+                        pending.append(previous)
+            if free is None:
+                break
+            family = free
+            while True:
+                pool = parent[family]
+                owner[family] = pool
+                assigned[pool].add(family)
+                if pool == start:
+                    break
+                displaced = parent[pool]
+                assigned[pool].remove(displaced)
+                family = displaced
+    return [{"pool": p["pool"], "targetFamilies": limits[p["pool"]],
+             "reusedFamilyIds": sorted(assigned[p["pool"]]),
+             "missingFamilies": limits[p["pool"]]-len(assigned[p["pool"]])} for p in pools]

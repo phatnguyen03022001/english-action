@@ -600,6 +600,31 @@ class RecoveryTests(unittest.TestCase):
         with self.assertRaises(ci.Blocked):
             ci.revision_targets(invalid, history)
 
+    def test_text_audit_adopts_only_new_factory_revisions(self):
+        self.contract_gap_target()
+        adoption=self.api.hist[-1]
+        self.target.update(eligibility_from=adoption,eligibility_pin="d"*40,
+                           eligibility_product_revision="e"*40)
+        first="1234567890"*4
+        final="2345678901"*4
+        history=[*self.api.hist,first,final]
+        self.target.update(text_foundation_from=first,text_foundation_pin="a"*40)
+        before=ci.revision_targets(self.target,history)
+        self.target.update(text_foundation_audit_from=final,text_foundation_audit_pin="2"*40)
+        after=ci.revision_targets(self.target,history)
+        self.assertEqual([after[k]["pin"] for k in history[:-1]],
+                         [before[k]["pin"] for k in history[:-1]])
+        self.assertEqual(after[final]["pin"],"2"*40)
+        self.assertTrue(after[final]["text_foundation_audit_active"])
+        self.assertEqual(after[final]["e02_product_revisions"],before[final]["e02_product_revisions"])
+        declared=ci.historical_declared_pins(
+            {**self.target,"historical_pins":[[history[0],self.target["pin"]]]},
+            history,{v["pin"] for v in after.values()})
+        self.assertEqual(declared,{k:v["pin"] for k,v in after.items()})
+        for change in ({"text_foundation_audit_from":first},{"text_foundation_audit_pin":"a"*40}):
+            with self.assertRaises(ci.Blocked):
+                ci.revision_targets({**self.target,**change},history)
+
     def test_contract_gap_unverified_new_product_revision_blocks_execution(self):
         self.contract_gap_target()
         for product_history, expected in ((["b" * 40], "BLOCKED"),
