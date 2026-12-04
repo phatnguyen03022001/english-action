@@ -39,6 +39,9 @@
       "contract_gap_from": "cc8d10fce1fef49e42959895bcfbe76d04be5b64",
       "contract_gap_pin": "d34ac39e173a15c8858dd3673ba89b3085bea681",
       "contract_gap_product_revision": "e89dfaf53c5ccd4fb9a06e78c5aa15da51378a2a",
+      "eligibility_from": "e6bbf586823a00a328b4251d5b7ac674eb442d77",
+      "eligibility_pin": "98873abedc78616cadf4204b141b3067a075bfb1",
+      "eligibility_product_revision": "c3536db5c3953a06019246a5d85740bd608ec7c4",
       "historical_pins": [
         ["4e72321f5ab6b96f621925a8195ac69a550cfe6b", "c36ba2180346bdb7475154820332c5d04b941456"],
         ["830beabc80e7c5c7fda05c6b3ec673cf89ad0e76", "dbc99e56ec3e415629313c0d151db88bb58f9a20"],
