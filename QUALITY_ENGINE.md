@@ -65,7 +65,7 @@ The JSON sidecar carries the existing asset fields (identity, revision, checksum
 
 Source code and private data have distinct owners: `english-action` publishes only reusable public-safe Python code and tests; `english-content` owns schemas, datasets, evidence, editorial policy, publication metadata and confidential fixtures.
 
-## CONTENT-QUALITY-02: bounded AI-only N2-06 eligibility
+## CONTENT-QUALITY-02: shared Foundation authoring-time eligibility
 
 `english_action.content.eligibility.assess_n2_cloze(state, batch, candidate_id, ...)`
 uses the **existing persisted Spawn state and `prepare_text_review`**; it never
@@ -92,6 +92,24 @@ preflights the two-correction budget before provider invocation, and
 `persist` independently blocks a third changed revision. Callers must preserve
 that logical source reference across retries; changed references without
 authenticated lineage cannot establish a cross-reference correction history.
+
+The shared `prepare_foundation_text_review` / `assess_foundation_text` /
+`record_foundation_text_decision` path retains legacy eight-branch bindings.
+Expanded authoring may use an explicit, independently authenticated
+`qualificationScope` (`text_activity` or `text_source_preparation`) on a v2
+snapshot. The verifier must independently establish the selected Product
+objective, actual recipe/branch, scope, source modality and deterministic
+validation; candidate-declared scope is not authority. All six InteractionKinds
+use the same evidence and decision mechanism, with exact closed solution sets,
+matching relations/ordering alternatives, open checklist review and structured
+source interpretation. Unsupported contextual blank/adjacency policies remain
+HOLD. A speech response can only enter the text-source preparation path here.
+A verified preparation is identified separately under `textPreparation`; the
+outer activity stays HOLD and has no activity consumer snapshot. The final
+media-dependent activity requires its own revision-matched media evidence.
+This extends authoring quality contracts, not producers, learner delivery,
+runtime grading or release authorization. Revoked/disputed/expired evidence
+cannot establish a new qualification.
 
 The synthetic public positive test uses explicit **synthetic-only verifier stubs**
 and is never valid publication evidence. The real private `cloze-01` candidate

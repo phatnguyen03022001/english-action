@@ -1,4 +1,4 @@
-"""Bounded N2-06 authoring-time eligibility; not a publisher or learner grader.
+"""Foundation authoring-time eligibility; not a publisher or learner grader.
 
 The private caller supplies persisted Spawn state or an authenticated Factory
 snapshot, and independent QA, source, rights, policy and dependency verifiers.
@@ -17,7 +17,9 @@ _USE = "foundation_p0a_text"
 
 def _fresh(record: dict, now: datetime) -> bool:
     try:
-        if not isinstance(record, dict) or not record.get("verifiedAt"):
+        if (not isinstance(record, dict) or not record.get("verifiedAt")
+                or record.get("revokedAt") or record.get("disputed")
+                or record.get("status") in ("revoked", "disputed", "expired")):
             return False
         observed = datetime.fromisoformat(record["verifiedAt"].replace("Z", "+00:00"))
         if observed.tzinfo is None or observed > now:
@@ -370,6 +372,14 @@ def _assess_bound(item, packet, binding, corrections, *, n2,
 
 
 def _foundation_qa(item, packet, evaluation, blind=None):
+    """Malformed or unsupported editorial evidence holds only its candidate."""
+    try:
+        return _foundation_qa_findings(item, packet, evaluation, blind)
+    except (KeyError, TypeError, ValueError, AttributeError, IndexError):
+        return False
+
+
+def _foundation_qa_findings(item, packet, evaluation, blind):
     """Require substantive, exact-revision judgments; never infer truth from a digest."""
     answer = item["content"]["answerSpec"]["answer"]
     core = item["content"]["item"]
@@ -399,14 +409,22 @@ def _foundation_qa(item, packet, evaluation, blind=None):
     if "family" in packet:
         if not finding(checks.get("familyEquivalence"), packet.get("family")):
             return False
-    if answer.get("reviewMode") == "self_review":
-        # Examples are never an exhaustive key and a sample mismatch is not an error.
-        reviewed = {k:answer[k] for k in ("requirements","checklist","rubricRef",
-                     "reviewedExamples","limitations") if k in answer}
-        return ("solutions" not in evaluation and
-                finding(checks.get("openReview"), reviewed)
-                and finding(checks.get("permissibleFeedback"), "self_review_only"))
+    structured = [source["content"] for source in core["sources"]
+                  if source.get("binding") == "embedded"
+                  and source["content"].get("kind") in ("table", "chart_facts")]
+    if structured and not finding(checks.get("sourceInterpretation"), structured):
+        return False
     kind = answer["kind"]
+    if answer.get("reviewMode") == "self_review" or kind in ("extended_text", "speech_response"):
+        # Examples are not exhaustive keys. Speech recording is learner evidence,
+        # not proof of an acoustic construct or an automatic scoring capability.
+        reviewed = {k:answer[k] for k in ("requirements","checklist","rubricRef",
+                     "reviewedExamples","limitations","reviewPolicyRef","evidenceRequired") if k in answer}
+        return (not any(k in evaluation for k in ("solutions","solutionFindings","optionFindings"))
+                and blind is None
+                and finding(checks.get("openReview"), reviewed)
+                and finding(checks.get("permissibleFeedback"), "self_review_only"))
+
     if kind == "choice":
         expected = [sorted(answer["correctKeys"])]
     elif kind == "short_text":
@@ -419,7 +437,13 @@ def _foundation_qa(item, packet, evaluation, blind=None):
             return False
         expected = {k:v["acceptedValues"] for k,v in answer["blanks"].items()}
     elif kind == "matching_ordering":
-        expected = [answer["sequence"], *answer.get("alternativeSequences", [])]
+        if answer["relationMode"] == "complete_order":
+            expected = [answer["sequence"], *answer.get("alternativeSequences", [])]
+        elif answer["relationMode"] == "pairing":
+            expected = answer["relations"]
+        else:
+            # Adjacency partial credit needs a separately verified evaluator policy.
+            return False
     else:
         return False
     def canonical_solutions(value):
@@ -448,6 +472,9 @@ def _foundation_qa(item, packet, evaluation, blind=None):
             or not rationale(blind.get("reasoning"))):
         return False
     if kind == "choice":
+        if answer.get("mode") == "position_set" and not finding(
+                checks.get("positionBindings"), answer["positions"]):
+            return False
         options = evaluation.get("optionFindings")
         if not isinstance(options, dict) or set(options) != set(answer["options"]):
             return False
@@ -468,11 +495,19 @@ def _foundation_claim_digests(item, packet):
             "/content/answerSpec/explanationVi": _hash(answer["explanationVi"]),
             "/objective": _hash(packet["objective"]), "/construct": _hash(packet["construct"]),
             "/responseConditions": _hash([packet["responseBranch"], packet["responseConstraints"]]),
-            **({"/family":_hash(packet["family"])} if "family" in packet else {})}
+            **({"/family":_hash(packet["family"])} if "family" in packet else {}),
+            **({"/qualificationScope":_hash(packet["qualificationScope"])}
+               if "qualificationScope" in packet else {})}
 
 
 def prepare_foundation_text_review(snapshot, *, verify_snapshot):
-    """Review an independently authenticated current, validated producer output."""
+    """Review an independently authenticated current, validated producer output.
+
+    Legacy drafts retain their original packet/binding. Expanded producers must
+    authenticate the selected Product construct, response and qualification scope
+    as part of snapshot verification, not merely accept a candidate's declaration.
+    This entry point never qualifies a final activity that requires media.
+    """
     from .foundation_text import TEXT_BRANCHES, independent_family_valid
     snapshot = deepcopy(snapshot)
     if not isinstance(snapshot, dict) or not _trusted(verify_snapshot, snapshot=deepcopy(snapshot)):
@@ -488,13 +523,30 @@ def prepare_foundation_text_review(snapshot, *, verify_snapshot):
         raise ValueError("FACTORY_SNAPSHOT_INVALID")
     core, answer = draft["records"]
     branch = core["response"]["interactionKind"]
-    if ((draft["recipe"], branch) not in TEXT_BRANCHES
+    scope = draft.get("qualificationScope")
+    if scope is None:
+        if (draft["recipe"], branch) not in TEXT_BRANCHES:
+            raise ValueError("FACTORY_QUALIFICATION_SCOPE_REQUIRED")
+    elif (scope not in ("text_activity", "text_source_preparation")
+          or draft.get("contractVersion") != "foundation-text/v2"
+          or not core["sources"]
+          or any(source.get("binding") != "embedded" or
+                 source["content"].get("kind") not in ("text","segments","transcript","table","chart_facts")
+                 for source in core["sources"])):
+        raise ValueError("FACTORY_QUALIFICATION_SCOPE_INVALID")
+    if (branch == "speech_response" and scope != "text_source_preparation"):
+        raise ValueError("FACTORY_MEDIA_REQUIRED")
+    if (branch not in ("choice","fill_blank","short_text","matching_ordering","extended_text","speech_response")
+            or core["response"] != answer["response"]
+            or answer["answer"]["kind"] != branch
+            or answer["answer"]["mode"] != core["response"]["variant"]
             or core["recipeCode"] != draft["recipe"]
             or core["revision"] != answer["revision"] or core["revision"] != draft["revision"]
             or snapshot["productAuthority"]["commit"] != core["objectiveRefs"][0]["productRef"]["sourceCommit"]
             or snapshot["policyAuthority"]["commit"] != snapshot["productAuthority"]["commit"]):
         raise ValueError("FACTORY_CONSTRUCT_MISMATCH")
     if draft["role"] == "independent" and (draft.get("contractVersion") != "foundation-text/v2"
+            or scope == "text_source_preparation" or branch in ("extended_text","speech_response")
             or not independent_family_valid(draft["recipe"], answer["answer"], draft.get("family"))):
         raise ValueError("INDEPENDENT_FAMILY_INVALID")
     content = {"item": core, "answerSpec": answer}
@@ -515,8 +567,14 @@ def prepare_foundation_text_review(snapshot, *, verify_snapshot):
               "productAuthority": snapshot["productAuthority"], "policyAuthority": snapshot["policyAuthority"]}
     if "family" in draft:
         packet["family"] = deepcopy(draft["family"])
+    if scope is not None:
+        packet["qualificationScope"] = scope
+        if answer["answer"].get("mode") == "position_set":
+            packet["stimulus"]["positions"] = [p["key"] for p in answer["answer"]["positions"]]
+    use_scope = ("foundation_text_source_preparation" if scope == "text_source_preparation" else
+                 "foundation_text_independent" if draft["role"] == "independent" else "foundation_text")
     binding = {"candidateId": item["candidateId"], "recipe": item["recipe"],
-               "useScope": "foundation_text_independent" if draft["role"] == "independent" else "foundation_text", "candidateRevision": item["revision"],
+               "useScope": use_scope, "candidateRevision": item["revision"],
                "contentHash": item["contentHash"], "sourceRef": item["sourceRef"],
                "sourceRevision": item["sourceRevision"], "blindPacketDigest": _hash(packet),
                "factoryBindingDigest": item["factoryBindingDigest"],
@@ -544,6 +602,14 @@ def assess_foundation_text(snapshot, *, verify_snapshot=None, **evidence):
         result["reasons"] = sorted(set(result["reasons"] + ["LEGACY_CONTRACT_REQUIRES_REQUALIFICATION"]))
     if not _trusted(verify_snapshot, snapshot=deepcopy(snapshot)):
         return _invalid_snapshot({"useScope": "foundation_text"})
+    if handoff["binding"]["useScope"] == "foundation_text_source_preparation":
+        preparation = result["consumerSnapshot"]
+        if preparation is not None:
+            preparation["contractVersion"] = "content-quality-02/foundation-text-preparation/v1"
+        result["textPreparation"] = {"status": result["outcome"], "snapshot": preparation}
+        result["consumerSnapshot"] = None
+        result["outcome"] = "HOLD"
+        result["reasons"] = sorted(set(result["reasons"] + ["FINAL_ACTIVITY_MEDIA_OR_USE_UNVERIFIED"]))
     return result
 
 
