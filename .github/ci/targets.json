@@ -42,6 +42,8 @@
       "eligibility_from": "e6bbf586823a00a328b4251d5b7ac674eb442d77",
       "eligibility_pin": "98873abedc78616cadf4204b141b3067a075bfb1",
       "eligibility_product_revision": "c3536db5c3953a06019246a5d85740bd608ec7c4",
+      "text_foundation_from": "f0620e704d43c7ac3c98fe91221d3dad6c0ccf3b",
+      "text_foundation_pin": "3b3e35e93957e21cea34fabca22d7c6a20c3c692",
       "historical_pins": [
         ["4e72321f5ab6b96f621925a8195ac69a550cfe6b", "c36ba2180346bdb7475154820332c5d04b941456"],
         ["830beabc80e7c5c7fda05c6b3ec673cf89ad0e76", "dbc99e56ec3e415629313c0d151db88bb58f9a20"],
