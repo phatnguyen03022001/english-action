@@ -701,7 +701,7 @@ def command(args, cwd, env=None, timeout=300, *, test_counts=None, expected_test
         raise Blocked("Command unavailable or timed out; details redacted") from None
 
 
-def checkout(repo, sha, path, token=None):
+def checkout(repo, sha, path, token=None, *, history=False):
     path.mkdir()
     env = clean_env()
     env["GIT_TERMINAL_PROMPT"] = "0"
@@ -711,7 +711,7 @@ def checkout(repo, sha, path, token=None):
                    GIT_CONFIG_VALUE_0="AUTHORIZATION: basic " + encoded)
     for args in (["git", "init", "--quiet"],
                  ["git", "remote", "add", "origin", f"https://github.com/{CONFIG['owner']}/{repo}.git"],
-                 ["git", "fetch", "--quiet", "--depth=1", "origin", sha],
+                 ["git", "fetch", "--quiet", *([] if history else ["--depth=1"]), "origin", sha],
                  ["git", "checkout", "--quiet", "--detach", "FETCH_HEAD"]):
         if not command(args, path, env=env):
             raise Blocked("Exact-SHA checkout failed; details redacted")
@@ -726,7 +726,12 @@ def verify(repo, sha, target, suite, token):
     with tempfile.TemporaryDirectory(prefix="central-ci-", dir=os.environ["RUNNER_TEMP"]) as tmp:
         root = Path(tmp)
         source, engine = root / "source", root / "engine"
-        checkout(repo, sha, source, token)
+        if repo == "english-content" and suite == "content-quality" and target.get("eligibility_active"):
+            # Immutable cohort qualification verifies historical artifact bytes
+            # and ancestry. Keep other checkouts shallow and credentials ephemeral.
+            checkout(repo, sha, source, token, history=True)
+        else:
+            checkout(repo, sha, source, token)
         checkout("english-action", target["pin"], engine)
         if suite == "content-quality" and f01_active:
             schema_root = source / "schemas"

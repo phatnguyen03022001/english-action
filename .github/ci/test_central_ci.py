@@ -1594,7 +1594,8 @@ class IsolationTests(unittest.TestCase):
                     patch.dict(os.environ, {"RUNNER_TEMP": tmp, "GITHUB_SHA": "c" * 40,
                                             "CENTRAL_CI_TOKEN": "never-pass"}):
                 roots = {}
-                def checkout(repo, sha, path, token=None):
+                def checkout(repo, sha, path, token=None, *, history=False):
+                    self.assertEqual(history, repo == "english-content")
                     if repo == "english":
                         path.mkdir()
                         roots[sha] = str(path)
@@ -2185,14 +2186,17 @@ class IsolationTests(unittest.TestCase):
             self.assertEqual(output.getvalue(), "")
 
     def test_checkout_checks_exact_sha_and_never_persists_credentials(self):
-        with tempfile.TemporaryDirectory() as tmp, patch.object(ci, "command", return_value=True) as command, \
-                patch.object(ci.subprocess, "check_output", return_value="b" * 40 + "\n"):
-            with self.assertRaises(ci.Blocked):
-                ci.checkout("english", "a" * 40, Path(tmp) / "source", "credential")
-        fetch = command.call_args_list[2]
-        self.assertIn("a" * 40, fetch.args[0])
-        self.assertNotIn("credential", " ".join(fetch.args[0]))
-        self.assertEqual(fetch.kwargs["env"]["GIT_CONFIG_COUNT"], "1")
+        for history in (False, True):
+            with self.subTest(history=history), tempfile.TemporaryDirectory() as tmp, \
+                    patch.object(ci, "command", return_value=True) as command, \
+                    patch.object(ci.subprocess, "check_output", return_value="b" * 40 + "\n"):
+                with self.assertRaises(ci.Blocked):
+                    ci.checkout("english", "a" * 40, Path(tmp) / "source", "credential", history=history)
+                fetch = command.call_args_list[2]
+                self.assertIn("a" * 40, fetch.args[0])
+                self.assertEqual("--depth=1" in fetch.args[0], not history)
+                self.assertNotIn("credential", " ".join(fetch.args[0]))
+                self.assertEqual(fetch.kwargs["env"]["GIT_CONFIG_COUNT"], "1")
 
 
 
