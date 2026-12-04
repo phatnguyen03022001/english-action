@@ -240,6 +240,18 @@ def generate_v2(v1: dict, reg: dict) -> dict:
                                     "afterDigest", "incomingEdges"])}}
     kind = result["$id"].split("/")[-1].removesuffix(".schema.json")
     result["properties"].update(extra.get(kind, {}))
+    if kind == "construction":
+        # Independent grammatical/pragmatic operations are constructions without
+        # an invented lexical sense. Historical sense-bound records are unchanged.
+        result["properties"].update(operationKind={"enum": ["grammar", "pragmatic"]},
+                                    explanationVi=s)
+        result["required"].remove("senseId")
+        result["allOf"].append({
+            "if": {"required": ["operationKind"]},
+            "then": {"properties": {"constructionType": {"const": "other"}},
+                     "required": ["explanationVi"], "not": {"required": ["senseId"]}},
+            "else": {"required": ["senseId"]},
+        })
     return result
 
 

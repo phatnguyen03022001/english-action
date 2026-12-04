@@ -573,6 +573,33 @@ class RecoveryTests(unittest.TestCase):
             with self.subTest(field=field), self.assertRaises(ci.Blocked):
                 ci.revision_targets(invalid, self.api.hist)
 
+    def test_text_foundation_adoption_preserves_all_prior_intervals(self):
+        self.contract_gap_target()
+        adoption = self.api.hist[-1]
+        self.target.update(eligibility_from=adoption, eligibility_pin="d" * 40,
+                           eligibility_product_revision="e" * 40)
+        before = ci.revision_targets(self.target, self.api.hist)
+        final = "1234567890" * 4
+        history = [*self.api.hist, final]
+        self.target.update(text_foundation_from=final, text_foundation_pin="a" * 40)
+        after = ci.revision_targets(self.target, history)
+        for sha in self.api.hist:
+            self.assertEqual({k:v for k,v in after[sha].items() if k not in ("text_foundation_from","text_foundation_pin")}, {k:v for k,v in before[sha].items() if k not in ("text_foundation_from","text_foundation_pin")})
+        self.assertEqual(after[final]["pin"], "a" * 40)
+        self.assertTrue(after[final]["text_foundation_active"])
+        self.assertEqual(after[final]["e02_product_revisions"], before[adoption]["e02_product_revisions"])
+        declared = ci.historical_declared_pins(
+            {**self.target, "historical_pins": [[history[0], self.target["pin"]]]},
+            history, {entry["pin"] for entry in after.values()})
+        self.assertEqual(declared, {sha:entry["pin"] for sha,entry in after.items()})
+        for change in ({"text_foundation_from":adoption}, {"text_foundation_pin":"d" * 40}):
+            with self.assertRaises(ci.Blocked):
+                ci.revision_targets({**self.target,**change},history)
+        invalid = dict(self.target)
+        del invalid["text_foundation_pin"]
+        with self.assertRaises(ci.Blocked):
+            ci.revision_targets(invalid, history)
+
     def test_contract_gap_unverified_new_product_revision_blocks_execution(self):
         self.contract_gap_target()
         for product_history, expected in ((["b" * 40], "BLOCKED"),

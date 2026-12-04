@@ -42,6 +42,10 @@ def check_bounded_word_count(record, state, item=None, *, owner=None) -> None:
     if record.get("itemRef", {}).get("targetKind") != "foundation_item":
         # Exam-specific counting conventions require their own verified policy.
         return
+    # An open Foundation short response is typed but explicitly self-reviewed.
+    # Bounds still apply to the response contract, not to a sample answer key.
+    if answer.get("reviewMode") == "self_review":
+        return
     values = answer.get("acceptedValues")
     if not isinstance(values, list) or not values:
         state.add("ANSWER_WORD_COUNT", owner, path + "acceptedValues")
@@ -129,6 +133,10 @@ def _response_check(record, state) -> None:
         if kind == "extended_text" and not answer.get("checklist"):
             state.add("REVIEW_CHECKLIST_MISSING", record, "answer/checklist")
         if kind == "short_text":
+            if answer.get("reviewMode") == "self_review" and (
+                    record["itemRef"].get("targetKind") != "foundation_item"
+                    or not answer.get("checklist") or "acceptedValues" in answer):
+                state.add("REVIEW_CHECKLIST_INVALID", record, "answer")
             ref = record["itemRef"]
             item = state.index.get((ref["targetKind"], ref["id"], ref["revision"]))
             check_bounded_word_count(record, state, item)

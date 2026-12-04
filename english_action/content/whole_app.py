@@ -347,6 +347,20 @@ class _Validation:
         for n, reference in enumerate(record.get("dependencies", ())):
             if "scope" in reference:
                 self.link(record, reference, f"dependencies/{n}", cycle_edge=True)
+        if kind == "foundation_item" and "knowledgeBindings" in record:
+            from .spawn import _hash
+            seen = set()
+            for n, binding in enumerate(record["knowledgeBindings"]):
+                ref = binding["ref"]
+                path = f"knowledgeBindings/{n}"
+                if (ref["targetKind"] not in _LEXICAL_PREFIXES or ref["id"] in seen
+                        or ref not in record.get("dependencies", [])):
+                    self.add("DEPENDENCY_KNOWLEDGE_BINDING", record, path)
+                seen.add(ref["id"])
+                target = self.link(record, ref, path, record_edge=False)
+                if target is not None and (_hash(target) != binding["recordDigest"]
+                                           or target.get("lifecycleStatus") != "active"):
+                    self.add("DEPENDENCY_KNOWLEDGE_STALE", record, path)
         if kind in ("foundation_item", "exam_item"):
             answer = self.link(record, {"scope": "canonical", "targetKind": "answer_spec",
                                         **record["answerSpecRef"]}, "answerSpecRef")

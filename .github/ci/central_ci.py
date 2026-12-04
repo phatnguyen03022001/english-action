@@ -244,6 +244,11 @@ def revision_targets(target, history):
     int03_fields = {"int03_from", "int03_pin"}
     gap_fields = {"contract_gap_from", "contract_gap_pin", "contract_gap_product_revision"}
     eligibility_fields = {"eligibility_from", "eligibility_pin", "eligibility_product_revision"}
+    text_fields = {"text_foundation_from", "text_foundation_pin"}
+    if text_fields.intersection(target):
+        if not text_fields.issubset(target) or not eligibility_fields.issubset(target):
+            raise Blocked("Incomplete TEXT-FIRST-FOUNDATION adoption configuration")
+
     if eligibility_fields.intersection(target):
         if not eligibility_fields.issubset(target) or not gap_fields.issubset(target):
             raise Blocked("Incomplete CONTENT-ELIGIBILITY-01 adoption configuration")
@@ -369,6 +374,14 @@ def revision_targets(target, history):
         for sha in history[history.index(boundary):]:
             result[sha] = {**result[sha], "pin": pin_eligibility, "eligibility_active": True,
                            "e02_product_revisions": [*result[sha]["e02_product_revisions"], product_eligibility]}
+    if text_fields.issubset(target):
+        boundary = valid_sha(target["text_foundation_from"])
+        pin_text = valid_sha(target["text_foundation_pin"])
+        if (boundary not in history or history.index(boundary) <= history.index(target["eligibility_from"])
+                or pin_text == target["eligibility_pin"]):
+            raise Blocked("Text Foundation adoption SHA or pin invalid for verified main history")
+        for sha in history[history.index(boundary):]:
+            result[sha] = {**result[sha], "pin": pin_text, "text_foundation_active": True}
     return result
 
 
@@ -428,7 +441,7 @@ def historical_declared_pins(target, history, public_history):
     if not isinstance(boundaries, list) or not boundaries:
         raise Blocked("Invalid historical pin boundaries")
     pairs = list(boundaries)
-    for name in ("e02", "e03", "e04", "e05", "int02", "int01", "int03", "contract_gap", "eligibility"):
+    for name in ("e02", "e03", "e04", "e05", "int02", "int01", "int03", "contract_gap", "eligibility", "text_foundation"):
         if f"{name}_from" in target:
             pairs.append([target[f"{name}_from"], target.get(f"{name}_pin")])
     previous = -1
@@ -768,6 +781,14 @@ def verify(repo, sha, target, suite, token):
                              engine / "tests" / "test_factory_n2_eligibility.py"):
                     if not path.is_file() or path.is_symlink() or path.parent.is_symlink():
                         raise Blocked("Required eligibility implementation or regression unavailable; details redacted")
+            if target.get("text_foundation_active"):
+                for path in (source / "tools" / "factory_evidence.py",
+                             source / "tools" / "factory_text.py",
+                             source / "tools" / "foundation_authority.py",
+                             integration / "test_text_foundation.py",
+                             engine / "english_action" / "content" / "foundation_text.py"):
+                    if not path.is_file() or path.is_symlink() or path.parent.is_symlink():
+                        raise Blocked("Required text Foundation implementation unavailable; details redacted")
             for n, revision in enumerate(target["e02_product_revisions"]):
                 product = root / f"product-authority-{n}"
                 checkout("english", valid_sha(revision), product, token)

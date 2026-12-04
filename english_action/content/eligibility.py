@@ -193,14 +193,27 @@ def _assess_n2(item: dict, packet: dict, binding: dict, corrections: int | None,
                qa_run=None, claims=None, rights=None, policy=None, dependencies=None,
                verify_qa=None, verify_generation=None, verify_closure=None,
                verify_claim=None, verify_rights=None, verify_policy=None, verify_dependency=None) -> dict:
+    return _assess_bound(item, packet, binding, corrections, n2=True,
+                         qa_run=qa_run, claims=claims, rights=rights, policy=policy,
+                         dependencies=dependencies, verify_qa=verify_qa,
+                         verify_generation=verify_generation, verify_closure=verify_closure,
+                         verify_claim=verify_claim, verify_rights=verify_rights,
+                         verify_policy=verify_policy, verify_dependency=verify_dependency)
+
+
+def _assess_bound(item, packet, binding, corrections, *, n2,
+                  qa_run=None, claims=None, rights=None, policy=None, dependencies=None,
+                  verify_qa=None, verify_generation=None, verify_closure=None,
+                  verify_claim=None, verify_rights=None, verify_policy=None, verify_dependency=None):
     candidate_id = binding["candidateId"]
+    recipe, use_scope = binding["recipe"], binding["useScope"]
     factory = "factoryBindingDigest" in binding
     def exact_factory_evidence(record):
         return not factory or (record.get("factoryBindingDigest") == binding["factoryBindingDigest"]
                                and record.get("candidateId") == candidate_id
                                and record.get("sourceRevision") == binding["sourceRevision"])
     reasons: list[str] = []
-    if validate_content("N2-06", item["content"]):
+    if n2 and validate_content("N2-06", item["content"]):
         return {"outcome": "REJECTED", "reasons": ["CONTENT_STRUCTURALLY_INVALID"],
                 "binding": binding, "consumerSnapshot": None, "qaRunId": None, "evidenceIds": []}
     if corrections is None:
@@ -217,8 +230,8 @@ def _assess_n2(item: dict, packet: dict, binding: dict, corrections: int | None,
 
     policy_version = policy.get("version") if isinstance(policy, dict) else None
     if (not isinstance(policy, dict) or not isinstance(policy_version, str)
-            or not policy_version or policy.get("recipe") != "N2-06"
-            or policy.get("useScope") != _USE or policy.get("objective") != packet["objective"]
+            or not policy_version or policy.get("recipe") != recipe
+            or policy.get("useScope") != use_scope or policy.get("objective") != packet["objective"]
             or policy.get("status") != "active"
             or (factory and policy.get("authority") != binding["policyAuthority"])
             or not _trusted(verify_policy, policy=policy, binding=binding)):
@@ -233,33 +246,50 @@ def _assess_n2(item: dict, packet: dict, binding: dict, corrections: int | None,
         blind = qa_run.get("blind")
         comparison = qa_run.get("comparison")
         evaluation = qa_run.get("evaluation")
-        proposed = [item["content"]["key"], *item["content"]["alternatives"]]
-        # A single keyed evaluation is sufficient when authenticated and meaningful.
-        # Keep the historical blind-before-keyed packet as an optional stricter path.
-        if isinstance(evaluation, dict) and blind is None and comparison is None:
-            solutions = evaluation.get("answers")
-            checks = evaluation.get("checks")
+        if not n2:
+            evaluation = qa_run.get("evaluation")
+            checks = evaluation.get("checks") if isinstance(evaluation, dict) else None
             qa_content_valid = (
-                evaluation.get("status") == "supported"
+                isinstance(evaluation, dict) and evaluation.get("status") == "supported"
                 and evaluation.get("uncertain") is False
-                and isinstance(evaluation.get("reasoning"), str)
-                and bool(evaluation["reasoning"].strip())
+                and evaluation.get("answerDigest") == _hash(item["content"]["answerSpec"])
+                and isinstance(evaluation.get("reasoning"), str) and bool(evaluation["reasoning"].strip())
                 and isinstance(checks, dict)
                 and all(isinstance(checks.get(k), str) and bool(checks[k].strip())
                         for k in ("linguisticCorrectness", "answerCompleteness",
                                   "vietnameseExplanation", "suitability")))
+            solutions_valid = True
         else:
-            solutions = blind.get("answers") if isinstance(blind, dict) else None
-            qa_content_valid = (
-                isinstance(blind, dict)
-                and isinstance(blind.get("reasoning"), str) and bool(blind["reasoning"].strip())
-                and blind.get("uncertain") is False
-                and isinstance(comparison, dict)
-                and comparison.get("status") == "supported"
-                and comparison.get("key") == item["content"]["key"]
-                and comparison.get("alternatives") == item["content"]["alternatives"]
-                and isinstance(comparison.get("reasoning"), str)
-                and bool(comparison["reasoning"].strip()))
+            proposed = [item["content"]["key"], *item["content"]["alternatives"]]
+            # A single keyed evaluation is sufficient when authenticated and meaningful.
+            # Keep the historical blind-before-keyed packet as an optional stricter path.
+            if isinstance(evaluation, dict) and blind is None and comparison is None:
+                solutions = evaluation.get("answers")
+                checks = evaluation.get("checks")
+                qa_content_valid = (
+                    evaluation.get("status") == "supported"
+                    and evaluation.get("uncertain") is False
+                    and isinstance(evaluation.get("reasoning"), str)
+                    and bool(evaluation["reasoning"].strip())
+                    and isinstance(checks, dict)
+                    and all(isinstance(checks.get(k), str) and bool(checks[k].strip())
+                            for k in ("linguisticCorrectness", "answerCompleteness",
+                                      "vietnameseExplanation", "suitability")))
+            else:
+                solutions = blind.get("answers") if isinstance(blind, dict) else None
+                qa_content_valid = (
+                    isinstance(blind, dict)
+                    and isinstance(blind.get("reasoning"), str) and bool(blind["reasoning"].strip())
+                    and blind.get("uncertain") is False
+                    and isinstance(comparison, dict)
+                    and comparison.get("status") == "supported"
+                    and comparison.get("key") == item["content"]["key"]
+                    and comparison.get("alternatives") == item["content"]["alternatives"]
+                    and isinstance(comparison.get("reasoning"), str)
+                    and bool(comparison["reasoning"].strip()))
+            solutions_valid = (isinstance(solutions, list) and bool(solutions)
+                               and all(isinstance(v, str) and v.strip() for v in solutions)
+                               and {v.strip() for v in solutions} == {v.strip() for v in proposed})
         valid = (exact_factory_evidence(qa_run)
                  and qa_run.get("candidateId") == candidate_id
                  and qa_run.get("candidateRevision") == item["revision"]
@@ -268,9 +298,7 @@ def _assess_n2(item: dict, packet: dict, binding: dict, corrections: int | None,
                  and qa_run.get("sourceRevision") == item["sourceRevision"]
                  and qa_run.get("actorKind") == "ai" and qa_run.get("independence") == "separate_run"
                  and qa_content_valid
-                 and isinstance(solutions, list) and bool(solutions)
-                 and all(isinstance(s, str) and s.strip() for s in solutions)
-                 and {s.strip() for s in solutions} == {s.strip() for s in proposed}
+                 and solutions_valid
                  and _trusted(verify_qa, qa_run=qa_run, blind_packet=packet,
                               keyed_content=item["content"]))
         if not valid:
@@ -278,7 +306,7 @@ def _assess_n2(item: dict, packet: dict, binding: dict, corrections: int | None,
     binding["qaRunId"] = qa_id
 
     now = datetime.now(timezone.utc)
-    expected = _claim_digests(item, packet)
+    expected = _claim_digests(item, packet) if n2 else _foundation_claim_digests(item, packet)
     covered = set()
     evidence_ids = []
     if isinstance(claims, list):
@@ -296,7 +324,7 @@ def _assess_n2(item: dict, packet: dict, binding: dict, corrections: int | None,
                                ("evidenceId", "sourceId", "sourceVersion", "locator", "claim", "limitations"))
                     or not _fresh(ev, now)
                     or not _trusted(verify_claim, evidence=ev, path=path,
-                                    candidate=item, use_scope=_USE)):
+                                    candidate=item, use_scope=use_scope)):
                 continue
             covered.add(path)
             evidence_ids.append(ev["evidenceId"])
@@ -310,11 +338,11 @@ def _assess_n2(item: dict, packet: dict, binding: dict, corrections: int | None,
             or rights.get("contentHash") != item["contentHash"]
             or rights.get("sourceRevision") != item["sourceRevision"]
             or rights.get("policyVersion") != policy_version
-            or rights.get("useScope") != _USE
+            or rights.get("useScope") != use_scope
             or not all(isinstance(rights.get(k), str) and rights[k] for k in
                        ("evidenceId", "origin", "rightsHolder", "rightsBasis", "territory"))
             or not _fresh(rights, now)
-            or not _trusted(verify_rights, rights=rights, candidate=item, use_scope=_USE)):
+            or not _trusted(verify_rights, rights=rights, candidate=item, use_scope=use_scope)):
         reasons.append("SOURCE_OR_OUTPUT_RIGHTS_UNVERIFIED")
 
     if not isinstance(dependencies, list):
@@ -333,17 +361,107 @@ def _assess_n2(item: dict, packet: dict, binding: dict, corrections: int | None,
     snapshot = None
     if decision == "ELIGIBLE":
         snapshot = {
-            "contractVersion": "content-quality-02/n2-06/v1",
+            "contractVersion": "content-quality-02/n2-06/v1" if n2 else "content-quality-02/foundation-text/v1",
             "binding": deepcopy(binding), "qaRunId": qa_id,
             "evidenceIds": sorted(evidence_ids), "rightsEvidenceId": rights["evidenceId"],
             "dependencies": deepcopy(dependencies), "objective": packet["objective"],
-            "construct": packet["construct"], "responseBranch": "type_in",
+            "construct": packet["construct"], "responseBranch": packet["responseBranch"],
             "responseConstraints": deepcopy(packet["responseConstraints"]),
             "content": deepcopy(item["content"]),
         }
     return {"outcome": decision, "reasons": sorted(set(reasons)), "binding": binding,
             "qaRunId": qa_id, "evidenceIds": sorted(evidence_ids),
             "consumerSnapshot": snapshot}
+
+
+
+def _foundation_claim_digests(item, packet):
+    core, answer = item["content"]["item"], item["content"]["answerSpec"]
+    # Bind material assertions and reviewed response alternatives separately.
+    return {**{"/content/item/" + k: _hash(core[k]) for k in
+               ("prompt", "sources", "knowledgeOperation", "knowledgeBindings", "response")},
+            **{"/content/answerSpec/answer/" + k: _hash(v) for k, v in answer["answer"].items()},
+            "/content/answerSpec/explanationVi": _hash(answer["explanationVi"]),
+            "/objective": _hash(packet["objective"]), "/construct": _hash(packet["construct"]),
+            "/responseConditions": _hash([packet["responseBranch"], packet["responseConstraints"]])}
+
+
+def prepare_foundation_text_review(snapshot, *, verify_snapshot):
+    """Review an independently authenticated current, validated producer output."""
+    from .foundation_text import TEXT_BRANCHES
+    snapshot = deepcopy(snapshot)
+    if not isinstance(snapshot, dict) or not _trusted(verify_snapshot, snapshot=deepcopy(snapshot)):
+        raise ValueError("FACTORY_SNAPSHOT_UNVERIFIED")
+    draft = snapshot["draft"]
+    digest = draft["snapshotDigest"]
+    if (digest != _hash({k: v for k, v in draft.items() if k != "snapshotDigest"})
+            or draft["status"] != "HOLD" or draft["publicationEligible"] is not False
+            or draft["validation"]["status"] != "PASS"
+            or draft["role"] != "practice"
+            or draft["correctionRoundsUsed"] != draft["revision"] - 1
+            or not isinstance(draft["provenance"].get("currentAuthoring"), dict)):
+        raise ValueError("FACTORY_SNAPSHOT_INVALID")
+    core, answer = draft["records"]
+    branch = core["response"]["interactionKind"]
+    if ((draft["recipe"], branch) not in TEXT_BRANCHES
+            or core["recipeCode"] != draft["recipe"]
+            or core["revision"] != answer["revision"] or core["revision"] != draft["revision"]
+            or snapshot["productAuthority"]["commit"] != core["objectiveRefs"][0]["productRef"]["sourceCommit"]
+            or snapshot["policyAuthority"]["commit"] != snapshot["productAuthority"]["commit"]):
+        raise ValueError("FACTORY_CONSTRUCT_MISMATCH")
+    content = {"item": core, "answerSpec": answer}
+    item = {"candidateId": draft["candidateId"], "recipe": draft["recipe"],
+            "revision": draft["revision"], "sourceRef": core["provenance"]["sourceRef"],
+            "sourceRevision": draft["revision"], "status": "HOLD",
+            "content": content, "contentHash": _hash(content), "provenance": draft["provenance"],
+            "factoryBindingDigest": _hash(snapshot)}
+    # A keyed evaluation is supported; options are part of the stimulus, not the key.
+    packet = {"candidateId": item["candidateId"], "recipe": item["recipe"],
+              "sourceRef": item["sourceRef"], "sourceRevision": item["sourceRevision"],
+              "candidateRevision": item["revision"], "contentHash": item["contentHash"],
+              "objective": draft["objective"], "construct": draft["construct"],
+              "responseBranch": branch, "responseConstraints": [core["response"]],
+              "stimulus": {"prompt": core["prompt"], "sources": core["sources"],
+                           **{k: answer["answer"][k] for k in ("options", "tokens") if k in answer["answer"]}},
+              "factoryBindingDigest": item["factoryBindingDigest"], "role": draft["role"],
+              "productAuthority": snapshot["productAuthority"], "policyAuthority": snapshot["policyAuthority"]}
+    binding = {"candidateId": item["candidateId"], "recipe": item["recipe"],
+               "useScope": "foundation_text", "candidateRevision": item["revision"],
+               "contentHash": item["contentHash"], "sourceRef": item["sourceRef"],
+               "sourceRevision": item["sourceRevision"], "blindPacketDigest": _hash(packet),
+               "factoryBindingDigest": item["factoryBindingDigest"],
+               "correctionRoundsUsed": draft["correctionRoundsUsed"], "snapshotDigest": digest,
+               "productAuthority": packet["productAuthority"], "policyAuthority": packet["policyAuthority"],
+               "role": draft["role"]}
+    return {"candidate": item, "blindPacket": packet, "binding": binding,
+            "claimDigests": _foundation_claim_digests(item, packet),
+            "dependencies": deepcopy(draft["dependencies"])}
+
+
+def assess_foundation_text(snapshot, *, verify_snapshot=None, **evidence):
+    try:
+        handoff = prepare_foundation_text_review(snapshot, verify_snapshot=verify_snapshot)
+        if "dependencies" in evidence:
+            raise ValueError("FACTORY_DEPENDENCIES_NOT_OVERRIDABLE")
+    except (KeyError, TypeError, ValueError, AttributeError, IndexError):
+        return _invalid_snapshot({"useScope": "foundation_text"})
+    result = _assess_bound(handoff["candidate"], handoff["blindPacket"], handoff["binding"],
+                           handoff["binding"]["correctionRoundsUsed"], n2=False,
+                           dependencies=handoff["dependencies"], **evidence)
+    if not _trusted(verify_snapshot, snapshot=deepcopy(snapshot)):
+        return _invalid_snapshot({"useScope": "foundation_text"})
+    return result
+
+
+def record_foundation_text_decision(state, decision_id, snapshot, *, verify_snapshot=None, **evidence):
+    assessment = assess_foundation_text(snapshot, verify_snapshot=verify_snapshot, **evidence)
+    if "factoryBindingDigest" not in assessment["binding"]:
+        return state, {"status": "conflict", "code": "DECISION_REVISION_STALE"}
+    updated, receipt = _record_n2_decision(state, decision_id, assessment,
+                                          lambda binding: binding == assessment["binding"])
+    if receipt["status"] == "recorded":
+        updated["qualityDecisionHistory"][-1]["recordedAt"] = datetime.now(timezone.utc).isoformat()
+    return updated, receipt
 
 
 def record_n2_decision(state: dict, decision_id: str, assessment: dict) -> tuple[dict, dict]:

@@ -13,7 +13,7 @@ from .contracts import (PREFIXES, MISSING, SchemaDirectory, digest, evaluate_pub
 
 _KEY = re.compile(r"[A-Za-z0-9._:-]{1,120}\Z")
 _SOURCE_KEY = re.compile(r"[A-Za-z0-9._:/-]{1,240}\Z")
-_FORBIDDEN = set("_id schemaVersion language lemma pos entryKind multiwordKind homographNumber entryId sourceId targetSenseId sourceSenseId lifecycleStatus retirementMode retiredByDecisionId supersededByIds editorialStatus createdAt evidenceIds revision".split())
+_FORBIDDEN = set("_id schemaVersion language lemma pos entryKind multiwordKind homographNumber entryId senseId operationKind sourceId targetSenseId sourceSenseId lifecycleStatus retirementMode retiredByDecisionId supersededByIds editorialStatus createdAt evidenceIds revision".split())
 
 
 def blank_state() -> dict:
@@ -39,6 +39,7 @@ def _prefix(item: dict) -> str | None:
     if all(k in e for k in ("language", "lemma", "pos")):
         return "lex"
     for keys, p in ((("entryId", "definition"), "sns"), (("sourceSenseId", "alignmentMode"), "eqv"),
+                    (("operationKind", "pattern"), "con"),
                     (("senseId", "pattern"), "con"), (("anchorSenseId", "pattern"), "col"),
                     (("relationType", "sourceId"), "rel"), (("sourceId", "assertionIds"), "evd"),
                     (("title",), "src"), (("reviewerId", "subjectIds", "action"), "dec"),
