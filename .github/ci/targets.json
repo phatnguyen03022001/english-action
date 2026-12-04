@@ -46,6 +46,8 @@
       "text_foundation_pin": "3b3e35e93957e21cea34fabca22d7c6a20c3c692",
       "text_foundation_audit_from": "00a09c2b8f48a037b2abcab6560c879722a468cb",
       "text_foundation_audit_pin": "95ca923bf1d41affd2b6f814f9ec8523e8ad6a02",
+      "shared_quality_from": "0da3852ed4947f2f350ef78adc389c18e7abde4e",
+      "shared_quality_pin": "a62aa737f7dbae8cfdb373af6129746c5942c91b",
       "historical_pins": [
         ["4e72321f5ab6b96f621925a8195ac69a550cfe6b", "c36ba2180346bdb7475154820332c5d04b941456"],
         ["830beabc80e7c5c7fda05c6b3ec673cf89ad0e76", "dbc99e56ec3e415629313c0d151db88bb58f9a20"],
