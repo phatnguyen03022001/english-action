@@ -360,6 +360,9 @@ class _Validation:
                     # Canonical AnswerSpecs are resolved but not visited.
                     if not _response_matches(record.get("response", {}), answer.get("response", {})):
                         self.add("ANSWER_RESPONSE_MISMATCH", record, "response")
+                    elif record.get("response", {}).get("interactionKind") == "short_text":
+                        from .whole_app_semantics import check_bounded_word_count
+                        check_bounded_word_count(answer, self, record, owner=record)
                     if not _source_bindings_match(record, answer):
                         self.add("ANSWER_SOURCE_MISMATCH", record, "sources")
             for n, source in enumerate(record.get("sources", ())):

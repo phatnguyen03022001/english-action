@@ -6,6 +6,51 @@ def _duplicate(sequence: list) -> bool:
     return len(sequence) != len(set(sequence))
 
 
+def check_bounded_word_count(record, state, item=None, *, owner=None) -> None:
+    """Check declared bounds; Foundation counts whitespace-delimited units only."""
+    answer = record.get("answer", {})
+    if not isinstance(answer, dict) or answer.get("kind") != "short_text":
+        return
+    # A canonical AnswerSpec is attributed to the active borrowing item.
+    path = "answer/" if owner is None else "answerSpecRef/answer/"
+    owner = record if owner is None else owner
+    bounds = answer.get("wordCount")
+    limits = []
+    for source in (record, item):
+        if source is not None:
+            response = source.get("response")
+            constraints = response.get("constraints") if isinstance(response, dict) else None
+            if isinstance(constraints, dict) and "maxWords" in constraints:
+                limits.append(constraints["maxWords"])
+    if bounds is None and not limits:
+        return
+    if bounds is not None:
+        if not isinstance(bounds, dict) or "maximum" not in bounds:
+            state.add("ANSWER_WORD_COUNT_BOUNDS", owner, path + "wordCount")
+            return
+        limits.append(bounds["maximum"])
+    minimum = bounds.get("minimum", 0) if bounds is not None else 0
+    if (type(minimum) is not int or minimum < 0
+            or any(type(value) is not int or value < 1 for value in limits)
+            or any(minimum > value for value in limits)):
+        state.add("ANSWER_WORD_COUNT_BOUNDS", owner, path + "wordCount")
+        return
+    if len(set(limits)) > 1:
+        state.add("ANSWER_WORD_COUNT_CONFLICT", owner,
+                  path + "wordCount/maximum" if bounds is not None else "response/constraints/maxWords")
+        return
+    if record.get("itemRef", {}).get("targetKind") != "foundation_item":
+        # Exam-specific counting conventions require their own verified policy.
+        return
+    values = answer.get("acceptedValues")
+    if not isinstance(values, list) or not values:
+        state.add("ANSWER_WORD_COUNT", owner, path + "acceptedValues")
+        return
+    for n, value in enumerate(values):
+        if not isinstance(value, str) or not minimum <= len(value.split()) <= limits[0]:
+            state.add("ANSWER_WORD_COUNT", owner, f"{path}acceptedValues/{n}")
+
+
 def _response_check(record, state) -> None:
     answer = record["answer"]
     response = record["response"]
@@ -60,6 +105,19 @@ def _response_check(record, state) -> None:
             sequence = answer.get("sequence", ())
             if set(sequence) != set(tokens) or _duplicate(list(sequence)):
                 state.add("ANSWER_ORDER_INCOMPLETE", record, "answer/sequence")
+            seen = {tuple(sequence)}
+            for n, alternative in enumerate(answer.get("alternativeSequences", ())):
+                path = f"answer/alternativeSequences/{n}"
+                if any(token not in tokens for token in alternative):
+                    state.add("ANSWER_TOKEN_MISSING", record, path)
+                if set(alternative) != set(tokens) or _duplicate(list(alternative)):
+                    state.add("ANSWER_ORDER_INCOMPLETE", record, path)
+                identity = tuple(alternative)
+                if identity in seen:
+                    state.add("ANSWER_ALTERNATIVE_DUPLICATE", record, path)
+                seen.add(identity)
+        elif "alternativeSequences" in answer:
+            state.add("ANSWER_MODE_MISMATCH", record, "answer/alternativeSequences")
         for relation in answer.get("relations", ()):
             if relation["from"] not in tokens or relation["to"] not in tokens:
                 state.add("ANSWER_TOKEN_MISSING", record, "answer/relations")
@@ -70,6 +128,10 @@ def _response_check(record, state) -> None:
         # Structure is constrained by schema; open semantic equivalence is unverified.
         if kind == "extended_text" and not answer.get("checklist"):
             state.add("REVIEW_CHECKLIST_MISSING", record, "answer/checklist")
+        if kind == "short_text":
+            ref = record["itemRef"]
+            item = state.index.get((ref["targetKind"], ref["id"], ref["revision"]))
+            check_bounded_word_count(record, state, item)
 
 
 def _assessment_check(record, state) -> None:

@@ -95,6 +95,91 @@ class WholeAppTest(unittest.TestCase):
         outcome = self.check([stimulus(), item(), answer()])
         self.assertEqual((outcome["status"], outcome["diagnostics"]), ("PASS", []))
 
+    def bounded_graph(self, kind, mode, key):
+        candidate, spec = item(), answer()
+        candidate["response"] = spec["response"] = {
+            "interactionKind": kind, "variant": mode}
+        spec["answer"] = {"kind": kind, "mode": mode, **key}
+        return [stimulus(), candidate, spec]
+
+    def check_bounded(self, graph):
+        branch = graph[1]["response"]["interactionKind"]
+        return self.check(graph, trusted_foundation_authorities=(
+            synthetic_authority(branches=frozenset({branch})),))
+
+    def test_complete_order_alternatives_must_be_distinct_complete_token_sequences(self):
+        key = {"relationMode": "complete_order",
+               "tokens": {"a": "we", "b": "won", "c": "today"},
+               "optionReuse": "forbidden", "sequence": ["a", "b", "c"]}
+        for alternatives, expected in (
+            (None, None),
+            ([["c", "a", "b"]], None),
+            ([["c", "a", "x"]], "ANSWER_TOKEN_MISSING"),
+            ([["c", "a"]], "ANSWER_ORDER_INCOMPLETE"),
+            ([["c", "a", "a"]], "ANSWER_ORDER_INCOMPLETE"),
+            ([["c", "a", "b"], ["c", "a", "b"]], "ANSWER_ALTERNATIVE_DUPLICATE"),
+            ([["a", "b", "c"]], "ANSWER_ALTERNATIVE_DUPLICATE"),
+        ):
+            with self.subTest(alternatives=alternatives):
+                graph = self.bounded_graph("matching_ordering", "ordering", deepcopy(key))
+                if alternatives is not None:
+                    graph[2]["answer"]["alternativeSequences"] = alternatives
+                result = self.check_bounded(graph)
+                self.assertEqual(result["status"], "FAIL" if expected else "PASS", result)
+                if expected:
+                    self.assertIn(expected, codes(result))
+        graph = self.bounded_graph("matching_ordering", "matching", {
+            "relationMode": "pairing", "tokens": {"a": "left", "b": "right"},
+            "optionReuse": "forbidden", "relations": [{"from": "a", "to": "b"}],
+            "alternativeSequences": [["a", "b"]]})
+        self.assertIn("ANSWER_MODE_MISMATCH", codes(self.check_bounded(graph)))
+
+    def test_foundation_bounded_short_text_checks_every_accepted_value(self):
+        for values, bounds, expected in (
+            (["home"], {"maximum": 1}, None),
+            (["I am at home"], {"maximum": 4}, None),
+            (["I am at home"], {"maximum": 1}, "ANSWER_WORD_COUNT"),
+            (["home", "I am at home"], {"maximum": 1}, "ANSWER_WORD_COUNT"),
+            (["home"], {"minimum": 2, "maximum": 4}, "ANSWER_WORD_COUNT"),
+            (["home"], {"minimum": 3, "maximum": 1}, "ANSWER_WORD_COUNT_BOUNDS"),
+            (["I am at home"], None, None),
+            (["  don't\t re-enter  "], {"minimum": 2, "maximum": 2}, None),
+        ):
+            with self.subTest(values=values, bounds=bounds):
+                key = {"acceptedValues": values, "normalization": "exact", "spelling": "strict"}
+                if bounds is not None:
+                    key["wordCount"] = bounds
+                result = self.check_bounded(self.bounded_graph("short_text", "typed", key))
+                self.assertEqual(result["status"], "FAIL" if expected else "PASS", result)
+                if expected:
+                    self.assertIn(expected, codes(result))
+
+    def test_foundation_word_count_cannot_conflict_with_response_constraint(self):
+        graph = self.bounded_graph("short_text", "typed", {
+            "acceptedValues": ["at home"], "normalization": "exact", "spelling": "strict",
+            "wordCount": {"maximum": 2}})
+        graph[1]["response"] = {"interactionKind": "short_text", "variant": "typed",
+                                "constraints": {"maxWords": 1}}
+        result = self.check_bounded(graph)
+        self.assertEqual(result["status"], "FAIL", result)
+        self.assertIn("ANSWER_WORD_COUNT_CONFLICT", codes(result))
+        del graph[2]["answer"]["wordCount"]
+        result = self.check_bounded(graph)
+        self.assertEqual(result["status"], "FAIL", result)
+        self.assertIn("ANSWER_WORD_COUNT", codes(result))
+
+    def test_foundation_canonical_short_text_respects_active_item_word_limit(self):
+        graph = self.bounded_graph("short_text", "typed", {
+            "acceptedValues": ["at home"], "normalization": "exact", "spelling": "strict"})
+        graph[1]["response"] = {"interactionKind": "short_text", "variant": "typed",
+                                "constraints": {"maxWords": 1}}
+        result = self.check(graph[:2], canonical_records=(graph[2],),
+                            trusted_foundation_authorities=(
+                                synthetic_authority(branches=frozenset({"short_text"})),))
+        self.assertEqual(result["status"], "FAIL", result)
+        self.assertIn("ANSWER_WORD_COUNT", codes(result))
+        self.assertEqual(result["affected"], [graph[1]["id"]])
+
     def test_foundation_recipe_requires_authoritative_semantics(self):
         candidate = item()
         candidate.update(recipeCode="K3-27", primaryCompetency="K3",
