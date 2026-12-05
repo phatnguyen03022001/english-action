@@ -529,6 +529,33 @@ def _curriculum_brief(b, targets, memberships, index, schemas, authority):
             "productionAuthorized": False, "evidenceScope": "TEST_ONLY"}
 
 
+def _curriculum_media_requirement(group, learning, scope, modality):
+    """One authoritative interpretation for preparation and sizing.
+
+    Audio may be required for a branch's instructional models even when the
+    knowledge itself is text-only. Visual requirements remain focus-specific.
+    """
+    requirement = group["modalityRequirements"][modality]
+    if scope == "learningContent":
+        if modality == "audio" and learning[modality] == "REQUIRED":
+            return "REQUIRED"
+        if modality == "audio" and learning[modality] == "OPTIONAL" and requirement != "REQUIRED":
+            return "OPTIONAL"
+        if requirement != "REQUIRED" and learning[modality] == "NOT_APPLICABLE":
+            return "NOT_APPLICABLE"
+    return requirement
+
+
+def _exercise_media_requirements(modes, requirements):
+    """Selected exercise sources are fixed slots; optional paths stay unselected."""
+    for i, mode in enumerate(modes):
+        if mode in ("audio", "image"):
+            yield i, mode, "REQUIRED"
+    for modality in ("audio", "image"):
+        if modality not in modes:
+            yield -1, modality, ("OPTIONAL" if requirements[modality] == "OPTIONAL" else "NOT_APPLICABLE")
+
+
 def _curriculum_media(b, contract, item, answer, extras, canonical, schemas):
     """Resolve required/selected uses against exact DATA-04 inputs, not assets."""
     from .whole_app import _key
@@ -544,16 +571,44 @@ def _curriculum_media(b, contract, item, answer, extras, canonical, schemas):
     current = tuple(canonical_by_key.values())
     consumer = b["candidateId"] + "@" + str(b["revision"])
     targets, preparations = [], []
-    def add(slot, modality, requirement, selected, binding, record, selection=None):
+    lexical = {r["_id"]: r for r in canonical if "_id" in r}
+    def add(slot, modality, requirement, selected, binding, record, selection=None,
+            *, layer, group_ref, member_id, source_index=None):
         target = {"consumer": consumer, "slot": slot, "modality": modality,
-                  "requirement": requirement, "selected": selected}
+                  "requirement": requirement, "selected": selected,
+                  "layer": layer, "groupRef": group_ref, "memberId": member_id}
+        member = next(d for d in contract["membership"][group_ref]["members"] if d["id"] == member_id)
+        target["useContext"] = {"authority": contract["authority"], "member": member,
+            "membershipDigest": contract["membershipDigest"], "recipe": b["recipe"],
+            "objective": b["objective"], "role": b["role"], "branch": b["response"]["interactionKind"],
+            "binding": contract["binding"], "exposureHistory": contract["exposureHistory"],
+            "instructionDigests": sorted(r["sourceDigest"] for r in instruction
+                if (r["groupRef"], r["memberId"]) == (group_ref, member_id))}
+        if source_index is not None:
+            target["sourceIndex"] = source_index
         if binding is not None:
             target["sourceBinding"] = binding
         if modality == "image" and selected:
             selected_image = selection if selection is not None else (
                 record.get("production", {}) if record is not None else {})
+            _require(isinstance(selected_image, dict), "CURRICULUM_MEDIA_SELECTION_INVALID")
             target.update({k: selected_image[k] for k in ("classification", "semanticTarget", "semanticAnchor")
                            if k in selected_image})
+            if (layer == "knowledge" and member_id.startswith("sns_") and record is None
+                    and target.get("classification") in {"DIRECT", "CONTEXTUAL"}):
+                _require(target.get("semanticTarget") == lexical[member_id]["definition"],
+                         "CURRICULUM_MEDIA_IMAGE_SENSE_MISMATCH")
+                if target["classification"] == "CONTEXTUAL":
+                    _require(any(target.get("semanticAnchor") == e["english"]
+                                 for e in lexical[member_id].get("examples", [])),
+                             "CURRICULUM_MEDIA_IMAGE_ANCHOR_MISMATCH")
+            if (layer == "learningContent" and member_id.startswith("sns_")
+                    and binding and binding.get("binding") == "shared"):
+                # Do not pool lexical teaching pictures of different senses
+                # merely because their scene text/labels happen to coincide.
+                _require(target.get("semanticTarget") == lexical[member_id]["definition"],
+                         "CURRICULUM_MEDIA_IMAGE_SENSE_MISMATCH")
+                target["compatibilityContext"] = {"sense": member}
         targets.append((target, record))
         if record is not None:
             preparations.append({"slot": slot, **prepare_media_specification(
@@ -561,17 +616,19 @@ def _curriculum_media(b, contract, item, answer, extras, canonical, schemas):
     # Existing producer has already materialized exact embedded/shared source
     # bindings and the not-generated media specifications for these slots.
     media = iter(r for r in extras if r["kind"] in {"audio_source", "image_source"})
-    for n, source in enumerate(b["sourceInputs"]):
-        modality = source["modality"]
-        if modality not in {"audio", "image"}:
-            continue
-        record = next(media)
-        if modality == "image":
-            origin = "ai_pre_generated" if b["recipe"] == "K3-30" else "deterministic_static_png_svg"
-            _require(record["renderingOrigin"] == origin, "CURRICULUM_IMAGE_ORIGIN_MISMATCH")
-        elif b["recipe"] == "K1-19":
-            _require(len(record["turns"]) >= 2, "CURRICULUM_AUDIO_TURN_DEFICIT")
-        add("exercise:" + str(n), modality, "REQUIRED", True, record["sourceBinding"], record)
+    for n, modality, requirement in _exercise_media_requirements(
+            [r["modality"] for r in b["sourceInputs"]], contract["evaluationCriteria"]["modalities"]["exercise"]):
+        record = next(media) if n >= 0 else None
+        if record is not None:
+            if modality == "image":
+                origin = "ai_pre_generated" if b["recipe"] == "K3-30" else "deterministic_static_png_svg"
+                _require(record["renderingOrigin"] == origin, "CURRICULUM_IMAGE_ORIGIN_MISMATCH")
+            elif b["recipe"] == "K1-19":
+                _require(len(record["turns"]) >= 2, "CURRICULUM_AUDIO_TURN_DEFICIT")
+        add("exercise:" + (str(n) if n >= 0 else "unselected:" + modality),
+            modality, requirement, n >= 0, record["sourceBinding"] if record else None, record,
+            layer="exercise", group_ref=contract["binding"]["groupRef"],
+            member_id=contract["binding"]["memberId"], source_index=n)
 
     # Knowledge references and instructional uses are separate consumer uses.
     # They may share a compatible DATA-04 specification, but never inflate the
@@ -591,20 +648,12 @@ def _curriculum_media(b, contract, item, answer, extras, canonical, schemas):
         group = groups[ref]
         for scope in ("knowledge", "learningContent"):
             for modality in ("audio", "image"):
-                requirement = group["modalityRequirements"][modality]
-                if scope == "learningContent":
-                    learning = contract["evaluationCriteria"]["modalities"]["learningContent"][modality]
-                    if modality == "audio" and learning == "REQUIRED":
-                        requirement = "REQUIRED"
-                    elif modality == "audio" and learning == "OPTIONAL" and requirement != "REQUIRED":
-                        requirement = "OPTIONAL"
-                    elif requirement != "REQUIRED" and learning == "NOT_APPLICABLE":
-                        requirement = "NOT_APPLICABLE"
+                requirement = _curriculum_media_requirement(group,
+                    contract["evaluationCriteria"]["modalities"]["learningContent"], scope, modality)
                 key = (ref, member, scope, modality)
                 row = selected_inputs.pop(key, None)
                 if requirement == "NOT_APPLICABLE":
                     _require(row is None, "CURRICULUM_MEDIA_NOT_APPLICABLE")
-                    continue
                 record = row.get("specification") if row else None
                 selection = row.get("selection") if row else None
                 selected = requirement == "REQUIRED" or row is not None
@@ -622,15 +671,32 @@ def _curriculum_media(b, contract, item, answer, extras, canonical, schemas):
                         exact = members.get(target_ref.get("id"))
                         _require(exact is not None and target_ref.get("revision") == exact["revision"],
                                  "CURRICULUM_MEDIA_MEMBER_BINDING_MISMATCH")
-                        # A selected lexical sense may use its exact reviewed
-                        # form, but not a different entry/homograph in the group.
-                        lexical = {r["_id"]: r for r in canonical if "_id" in r}
                         selected_member = lexical.get(member, {})
                         selected_source = lexical.get(exact["id"], {})
+                        if modality == "image":
+                            # Entry identity is not sense identity. DATA-04
+                            # separately checks the exact definition and example.
+                            _require(member.startswith("sns_") and exact["id"] == member,
+                                     "CURRICULUM_MEDIA_IMAGE_SENSE_MISMATCH")
+                        else:
+                            # A different sense is never a pronunciation
+                            # substitute. An explicitly bound prerequisite form
+                            # may be used for a sense; DATA-04 checks its actual
+                            # form/IPA/variety and exact entry. Contextual
+                            # applicability is still an independently reviewed claim.
+                            same_member = exact["id"] == member
+                            prerequisite_form = (member.startswith("sns_")
+                                and exact["id"].startswith("frm_")
+                                and exact in contract["membership"][ref]["prerequisites"])
+                            _require(same_member or prerequisite_form,
+                                     "CURRICULUM_MEDIA_AUDIO_FORM_MISMATCH")
                         if selected_member.get("entryId") is not None:
                             _require(selected_source.get("entryId") == selected_member["entryId"],
                                      "CURRICULUM_MEDIA_MEMBER_BINDING_MISMATCH")
                     elif binding.get("binding") == "shared":
+                        if scope == "knowledge" and member.startswith(("sns_", "frm_")):
+                            raise ValueError("CURRICULUM_MEDIA_IMAGE_SENSE_MISMATCH" if modality == "image"
+                                             else "CURRICULUM_MEDIA_AUDIO_FORM_MISMATCH")
                         target_ref = binding.get("ref", {})
                         _require(any(r["groupRef"] == ref and r["memberId"] == member
                                      and r["source"]["id"] == target_ref.get("id")
@@ -645,7 +711,8 @@ def _curriculum_media(b, contract, item, answer, extras, canonical, schemas):
                         else:
                             _require(record["renderingOrigin"] == "ai_pre_generated",
                                      "CURRICULUM_IMAGE_ORIGIN_MISMATCH")
-                add(":".join(key), modality, requirement, selected, binding, record, selection)
+                add(":".join(key), modality, requirement, selected, binding, record, selection,
+                    layer=scope, group_ref=ref, member_id=member)
     _require(not selected_inputs, "CURRICULUM_MEDIA_INPUT_UNATTRIBUTED")
     result = reconcile_media_targets(targets, schemas=schemas, canonical_records=current)
     return preparations, {"inputs": deepcopy(b.get("mediaInputs", [])),
@@ -1840,8 +1907,288 @@ def _reconcile_curriculum_capacity(targets, pools, contexts, groups, memberships
             "productionAuthorized": False, "publicationEligible": False}
 
 
+def _curriculum_media_counts(rows):
+    """Count use bindings and union the existing DATA-04 material keys.
+
+    Subtotals sharing a group, branch or compatible specification are not
+    additive. A ready specification is not a verified asset.
+    """
+    counts = Counter(dict.fromkeys((
+        "consumerRequirementBindings", "requiredBindings", "optionalBindings", "notApplicableBindings",
+        "requiredAudioBindings", "requiredImageBindings", "selectedOptionalBindings",
+        "unselectedOptionalBindings", "noneImageBindings", "unresolvedMembershipBindings",
+        "unresolvedSelectionBindings", "demandBindings", "selectedGenerationBindings",
+        "missingSpecifications", "blockedSpecifications", "readyBindings",
+        "selectedAudioBindings", "selectedImageBindings", "minimumAudioUtteranceBindings",
+        "knownAudioUtteranceBindings", "unknownAudioUtteranceBindings", "knownAudioAssemblyBindings",
+        "minimumAudioAssemblyBindings", "aiSceneRequirementBindings", "deterministicGraphicRequirementBindings",
+        "unresolvedImageOriginBindings", "verifiedReuseBindings", "simulatedReuseBindings"), 0))
+    ready, assets, simulated, pending, genuine_pending = {}, set(), set(), set(), set()
+    classifications = Counter(dict.fromkeys(("DIRECT", "CONTEXTUAL", "NONE", "UNRESOLVED"), 0))
+    for row in rows:
+        requirement, modality = row["requirement"], row["modality"]
+        required = requirement == "REQUIRED"
+        optional = requirement == "OPTIONAL"
+        demand = required or (optional and row["selected"] and row.get("classification") != "NONE")
+        counts["consumerRequirementBindings"] += 1
+        counts["requiredBindings"] += required
+        counts["optionalBindings"] += optional
+        counts["notApplicableBindings"] += requirement == "NOT_APPLICABLE"
+        if required:
+            counts["required" + modality.title() + "Bindings"] += 1
+        counts["selectedOptionalBindings"] += optional and row["selected"]
+        counts["unselectedOptionalBindings"] += optional and not row["selected"]
+        counts["noneImageBindings"] += modality == "image" and row.get("classification") == "NONE"
+        if modality == "image" and row["selected"]:
+            classifications[row.get("classification") or "UNRESOLVED"] += 1
+        counts["unresolvedMembershipBindings"] += demand and row["unresolvedMembership"]
+        counts["demandBindings"] += demand
+        counts["selectedGenerationBindings"] += row["generationDemand"]
+        counts["unresolvedSelectionBindings"] += demand and not row["generationDemand"]
+        if row["generationDemand"]:
+            counts["selected" + modality.title() + "Bindings"] += 1
+        status = row["specificationReadiness"]
+        counts["missingSpecifications"] += demand and status != "READY"
+        counts["blockedSpecifications"] += demand and status == "BLOCKED"
+        if modality == "audio" and demand:
+            minimum = row.get("minimumTurns", 1)
+            counts["minimumAudioUtteranceBindings"] += minimum
+            counts["minimumAudioAssemblyBindings"] += minimum > 1
+            if row.get("audioUtterances") is None:
+                counts["unknownAudioUtteranceBindings"] += 1
+            else:
+                counts["knownAudioUtteranceBindings"] += row["audioUtterances"]
+                counts["knownAudioAssemblyBindings"] += row["audioUtterances"] > 1
+        if modality == "image" and demand:
+            origin = row.get("renderingOrigin") or row.get("plannedOrigin")
+            counts[{"ai_pre_generated": "aiSceneRequirementBindings",
+                    "deterministic_static_png_svg": "deterministicGraphicRequirementBindings"}.get(
+                       origin, "unresolvedImageOriginBindings")] += 1
+        if status == "READY":
+            key = row["compatibilityKey"]
+            ready.setdefault(key, row)
+            counts["readyBindings"] += 1
+            if not row.get("verifiedAssets"):
+                genuine_pending.add(key)
+            if row.get("verifiedAssets"):
+                assets.update(row["verifiedAssets"])
+                counts["verifiedReuseBindings"] += 1
+            elif row.get("simulatedAssets"):
+                simulated.update(row["simulatedAssets"])
+                counts["simulatedReuseBindings"] += 1
+            else:
+                pending.add(key)
+    audio = [r for r in ready.values() if r["modality"] == "audio"]
+    image = [r for r in ready.values() if r["modality"] == "image"]
+    return {**counts, "imageClassifications": dict(classifications),
+            "uniqueReadySpecifications": len(ready),
+            "uniqueReadyAudioSpecifications": len(audio),
+            "uniqueReadyImageSpecifications": len(image),
+            "compatibleRepeatedSpecificationBindings": counts["readyBindings"] - len(ready),
+            "audioUtterancesAcrossUniqueReadySpecs": sum(r["audioUtterances"] for r in audio),
+            "audioAssembliesAcrossUniqueReadySpecs": sum(r["audioUtterances"] > 1 for r in audio),
+            "aiImageSpecifications": sum(r["renderingOrigin"] == "ai_pre_generated" for r in image),
+            "deterministicImageSpecifications": sum(r["renderingOrigin"] == "deterministic_static_png_svg" for r in image),
+            "actualGeneratedAssets": None, "eligibleReusableAssets": None,
+            "verifiedReusableAssetsCredited": len(assets), "simulatedReusableAssetsCredited": len(simulated),
+            "remainingDemandBindings": counts["demandBindings"] - counts["verifiedReuseBindings"] - counts["simulatedReuseBindings"],
+            "remainingGenuineDemandBindings": counts["demandBindings"] - counts["verifiedReuseBindings"],
+            "remainingReadySpecificationDemand": len(pending),
+            "remainingGenuineReadySpecificationDemand": len(genuine_pending),
+            "remainingProductionDemand": None}
+
+
+def _curriculum_media_summary(rows):
+    dimensions = {name: {} for name in ("byLayer", "byModality", "byLevel", "byCompetency",
+        "byObjective", "byRecipe", "byBranch", "byCohort", "byGroup", "byMember", "byRole")}
+    for row in rows:
+        keys = [("byLayer", row["layer"]), ("byModality", row["modality"]),
+                ("byLevel", row["objective"][:2]), ("byCompetency", row["recipe"][:2]),
+                ("byObjective", row["objective"]), ("byRecipe", row["recipe"]), ("byGroup", row["groupRef"])]
+        if row["memberId"] is not None:
+            keys.append(("byMember", row["memberId"]))
+        for dim, field in (("byBranch", "branches"), ("byCohort", "cohorts"), ("byRole", "roles")):
+            keys.extend((dim, value) for value in row[field])
+        for dim, key in keys:
+            dimensions[dim].setdefault(key, []).append(row)
+    result = {"all": _curriculum_media_counts(rows)}
+    for dim, buckets in dimensions.items():
+        result[dim] = {key: _curriculum_media_counts(bucket) for key, bucket in sorted(buckets.items())}
+        if dim == "byGroup":
+            for key, bucket in buckets.items():
+                result[dim][key]["byLayer"] = {layer: _curriculum_media_counts(
+                    [r for r in bucket if r["layer"] == layer])
+                    for layer in ("knowledge", "learningContent", "exercise")}
+    return result
+
+
+def _curriculum_media_demand(branches, groups, pools, frozen, drafts=(), *,
+                             asset_admissions=(), verify_asset_use=None, test_only=False):
+    """Overlay actual producer requirements on the selected conditional floor.
+
+    A group/member has one baseline use per layer, modality and requirement
+    class. Branch and cohort views attribute equal obligations without multiplying
+    them; differing branch requirement classes remain distinct.
+    Distinct material/instructional uses in prepared briefs remain distinct.
+    Exercise uses bind the exact expanded pool slot and source index.
+    """
+    from .whole_app import select_media_target
+    from .eligibility import _fresh, _trusted
+    from datetime import datetime, timezone
+
+    recommended = [entry for entry in branches if entry["targetSpecification"]["recommended"]]
+    by_pool = {p["pool"]: (entry, entry["targetSpecification"])
+               for entry in recommended for p in entry["targetSpecification"]["rolePools"]}
+    by_branch = {(e["objective"], e["recipe"], e["branch"]): e["targetSpecification"] for e in recommended}
+    planned = {}
+    def row_for(key, layer, modality, requirement, entry, spec, ref, member, minimum=1, origin=None,
+                role=None):
+        # Conditional rows use the same selection contract as real producer
+        # rows, with no invented classification or source specification.
+        target = {"consumer": "conditional:" + _hash(key), "slot": layer, "modality": modality,
+                  "requirement": requirement, "selected": requirement == "REQUIRED"}
+        row = {**select_media_target(target), **target, "compatibilityKey": None,
+               "layer": layer, "groupRef": ref, "memberId": member,
+               "objective": entry["objective"], "recipe": entry["recipe"],
+               "branches": [entry["recipe"] + ":" + entry["branch"]],
+               "cohorts": [spec["cohort"]], "roles": [role] if role else sorted(p["role"] for p in spec["rolePools"]),
+               "minimumTurns": minimum, "plannedOrigin": origin,
+               "unresolvedMembership": member is None, "planningKey": list(key)}
+        previous = planned.get(key)
+        if previous is not None:
+            for field in ("branches", "cohorts", "roles"):
+                row[field] = sorted(set(row[field] + previous[field]))
+        planned[key] = row
+
+    for entry in recommended:
+        spec = entry["targetSpecification"]
+        for ref in spec["instructionalGroupRefs"]:
+            group = groups[ref]
+            for member in sorted(frozen.get(ref, {})) or [None]:
+                for layer in ("knowledge", "learningContent"):
+                    for modality in ("audio", "image"):
+                        req = _curriculum_media_requirement(group, spec["modalities"]["learningContent"], layer, modality)
+                        origin = None
+                        if modality == "image" and req == "REQUIRED" and entry["recipe"] in {"K3-30", "T1-38", "T1-40"}:
+                            origin = "ai_pre_generated" if entry["recipe"] == "K3-30" else "deterministic_static_png_svg"
+                        row_for((layer, ref, member, modality, req), layer, modality, req, entry, spec, ref, member,
+                                origin=origin)
+    for pool in pools:
+        entry, spec = by_pool[pool["pool"]]
+        for phase in ("base", "reserve"):
+            for n, slot in enumerate(pool[phase + "Slots"]):
+                ref, member = slot["focusRef"], slot.get("memberId")
+                modes = slot["sourceMode"].split("+")
+                for i, modality, requirement in _exercise_media_requirements(modes, spec["modalities"]["exercise"]):
+                    origin = (("ai_pre_generated" if entry["recipe"] == "K3-30" else "deterministic_static_png_svg")
+                              if modality == "image" and i >= 0 else None)
+                    row_for(("exercise", pool["pool"], phase, n, i, modality), "exercise", modality,
+                            requirement, entry, spec, ref, member,
+                            minimum=spec["audioSpecification"]["minimumTurnsPerAudioSourceBinding"]
+                                if modality == "audio" and i >= 0 else 1,
+                            origin=origin, role=pool["role"])
+
+    actual, matched = [], {}
+    for draft in drafts:
+        contract = draft["curriculumContract"]
+        binding = contract["binding"]
+        spec = by_branch[draft["objective"], draft["recipe"], draft["records"][0]["response"]["interactionKind"]]
+        media = contract["mediaReconciliation"]
+        for target, result in zip(media["targets"], media["requirements"], strict=True):
+            layer, ref, member, modality = (target[k] for k in ("layer", "groupRef", "memberId", "modality"))
+            key = ((layer, binding["pool"], binding["phase"], binding["slot"], target["sourceIndex"], modality)
+                   if layer == "exercise" else (layer, ref, member, modality, result["requirement"]))
+            _require(key in planned, "CURRICULUM_MEDIA_REPORT_TARGET_MISMATCH")
+            baseline = planned[key]
+            _require(baseline["requirement"] == result["requirement"]
+                     and draft["recipe"] + ":" + draft["records"][0]["response"]["interactionKind"] in baseline["branches"],
+                     "CURRICULUM_MEDIA_REPORT_REQUIREMENT_MISMATCH")
+            row = {**baseline, **result, "memberId": member, "unresolvedMembership": False,
+                   "consumer": target["consumer"], "slot": target["slot"],
+                   "branches": [draft["recipe"] + ":" + draft["records"][0]["response"]["interactionKind"]],
+                   "cohorts": [spec["cohort"]], "roles": [draft["role"]],
+                   "evidenceScope": ("TEST_ONLY" if (test_only
+                       or contract["evidenceScope"] == "TEST_ONLY"
+                       or draft.get("evidenceScope") == "TEST_ONLY"
+                       or draft.get("provenance", {}).get("currentAuthoring", {}).get("method") == "test-only")
+                       else contract["evidenceScope"])}
+            if layer == "learningContent":
+                row["instructionDigests"] = sorted(r["sourceDigest"] for r in contract["learningContent"]
+                    if (r["groupRef"], r["memberId"]) == (ref, member))
+            actual.append(row)
+            matched.setdefault(key, []).append(row)
+
+    # Reuse evidence is exact-use-bound and independently authenticated by
+    # the existing private admission boundary. No label or hash alone grants
+    # rights/quality. TEST_ONLY evidence never receives genuine credit.
+    ready_uses = {r["useBindingDigest"]: r for r in actual if r["specificationReadiness"] == "READY"}
+    diagnostics, admitted = [], []
+    _require(isinstance(asset_admissions, (list, tuple)), "CURRICULUM_MEDIA_ADMISSIONS_INVALID")
+    for admission in asset_admissions:
+        try:
+            row = ready_uses.get(admission["useBindingDigest"])
+            _require(row is not None, "CURRICULUM_MEDIA_ASSET_USE_STALE")
+            scope = "TEST_ONLY" if test_only or row["evidenceScope"] == "TEST_ONLY" else "GENUINE"
+            _require(admission["scope"] == scope, "CURRICULUM_MEDIA_ASSET_SCOPE_MISMATCH")
+            _require(admission["compatibilityKey"] == row["compatibilityKey"],
+                     "CURRICULUM_MEDIA_ASSET_COMPATIBILITY_MISMATCH")
+            _require(admission["status"] == "verified" and _fresh(admission, datetime.now(timezone.utc))
+                     and all(admission["checks"].get(k) == "PASS" for k in
+                             ("integrity", "dependencyBinding", "actualContent", "rightsClearance", "editorialAuthorization"))
+                     and isinstance(admission["assetId"], str) and admission["assetId"]
+                     and isinstance(admission["assetDigest"], str) and len(admission["assetDigest"]) == 64
+                     and all(c in "0123456789abcdef" for c in admission["assetDigest"]),
+                     "CURRICULUM_MEDIA_ASSET_EVIDENCE_UNRESOLVED")
+            _require(_trusted(verify_asset_use, admission=deepcopy(admission)),
+                     "CURRICULUM_MEDIA_ASSET_ADMISSION_UNVERIFIED")
+            admitted.append((row, admission, scope))
+        except (KeyError, TypeError, AttributeError):
+            diagnostics.append("CURRICULUM_MEDIA_ASSET_ADMISSION_INVALID")
+        except ValueError as exc:
+            diagnostics.append(str(exc))
+    asset_identities = {}
+    for row, admission, scope in admitted:
+        asset_identities.setdefault(admission["assetId"], set()).add(
+            (admission["assetDigest"], row["compatibilityKey"], scope))
+    for row, admission, scope in admitted:
+        if len(asset_identities[admission["assetId"]]) != 1:
+            diagnostics.append("CURRICULUM_MEDIA_ASSET_IDENTITY_CONFLICT")
+            continue
+        field = "simulatedAssets" if scope == "TEST_ONLY" else "verifiedAssets"
+        row[field] = sorted(set(row.get(field, []) + [admission["assetId"]]))
+
+    combined = []
+    for key, floor in planned.items():
+        observed = matched.get(key, [])
+        unobserved_branches = set(floor["branches"]) - {b for r in observed for b in r["branches"]}
+        if not observed:
+            combined.append(floor)
+        elif unobserved_branches:
+            # Preserve only the unresolved branch contexts. Different
+            # requirement classes already have distinct conditional keys.
+            specs = [by_branch[floor["objective"], floor["recipe"], branch.split(":")[-1]]
+                     for branch in unobserved_branches]
+            combined.append({**floor, "branches": sorted(unobserved_branches),
+                             "cohorts": sorted({spec["cohort"] for spec in specs}),
+                             "roles": sorted({p["role"] for spec in specs for p in spec["rolePools"]}),
+                             "unobservedBranchCompatibility": True})
+        combined.extend(observed)
+    report = _curriculum_media_summary(combined)
+    report["prepared"] = _curriculum_media_summary(actual)
+    report["prepared"]["requirements"] = actual
+    report["requirements"] = combined
+    report["assetAdmissionDiagnostics"] = sorted(set(diagnostics))
+    report["countBoundary"] = ("Conditional group/member use floor plus actual selected consumer uses. "
+        "Branch/cohort/role attributions and compatible material keys are non-additive. "
+        "Missing/blocked inputs retain demand. Exact asset census and final remaining production demand "
+        "are unknown; remainingReadySpecificationDemand counts known ready keys with uncovered uses.")
+    return report
+
+
 def reconcile_curriculum_targets(targets, *, memberships=None, ledger=None,
-                                 inventory=(), inventory_scope="GENUINE", verify_inventory=None):
+                                 inventory=(), inventory_scope="GENUINE", verify_inventory=None,
+                                 briefs=(), schemas=None, lexical_schemas=None, test_only=False,
+                                 asset_admissions=(), verify_asset_use=None):
     """Recompute the R02 recommended group floor through REQ-09.
 
     Alternatives are separately specified, never added to current demand.
@@ -1958,6 +2305,10 @@ def reconcile_curriculum_targets(targets, *, memberships=None, ledger=None,
 
 
     _require(not inventory or memberships is not None, "CURRICULUM_MEMBERSHIP_INPUT_INVALID")
+    _require(not briefs or (memberships is not None and schemas is not None and lexical_schemas is not None),
+             "CURRICULUM_MEDIA_REPORT_INPUT_REQUIRED")
+    _require(not asset_admissions or briefs, "CURRICULUM_MEDIA_REPORT_INPUT_REQUIRED")
+    report["mediaDemand"] = {"groupFloor": _curriculum_media_demand(branches, groups, pools, {})}
     if memberships is not None:
         _require(isinstance(memberships, dict) and set(memberships) <= set(groups)
                  and isinstance(ledger, dict) and state_valid(ledger),
@@ -2069,4 +2420,10 @@ def reconcile_curriculum_targets(targets, *, memberships=None, ledger=None,
         for ref, coverage in member_coverage.items():
             coverage["instructionalMissingMemberIds"] = report["capacity"]["instructionalCoverage"]["byGroup"][ref]["missingMemberIds"]
         report["memberCoverage"] = member_coverage
+        materialized = produce_text_cohort(list(briefs), ledger=ledger, lexical_schemas=lexical_schemas,
+            schemas=schemas, authority=targets.authority, curriculum_targets=targets, memberships=memberships,
+            test_only=test_only) if briefs else []
+        report["mediaDemand"]["membershipExpanded"] = _curriculum_media_demand(
+            branches, groups, expanded, frozen, materialized, asset_admissions=asset_admissions,
+            verify_asset_use=verify_asset_use, test_only=test_only)
     return report

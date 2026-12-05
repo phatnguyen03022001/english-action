@@ -1196,6 +1196,11 @@ def reconcile_media_targets(target_specs, *, schemas: WholeAppSchemas,
         counts["requirementBindings"] += 1
         row["requirement"] = target["requirement"]
         row["modality"] = target["modality"]
+        row["selected"] = target["selected"]
+        row["classification"] = target.get("classification")
+        row["specificationDigest"] = None
+        row["audioUtterances"] = None
+        row["renderingOrigin"] = None
         row["compatibilityKey"] = None
         row["useBindingDigest"] = None
         if row["targetValidity"] == "PASS" and target["modality"] == "image" and target["selected"]:
@@ -1204,6 +1209,10 @@ def reconcile_media_targets(target_specs, *, schemas: WholeAppSchemas,
             row.update(targetValidity="BLOCKED", specificationReadiness="BLOCKED")
         if row["targetValidity"] == "BLOCKED":
             counts["blockedTargets"] += 1
+            if target["selected"] and target.get("classification") != "NONE":
+                row["specificationReadiness"] = "BLOCKED" if specification is not None else "MISSING"
+                if not row["generationDemand"]:
+                    counts["missingSpecifications"] += 1
         if row["generationDemand"]:
             counts["generationRequirementBindings"] += 1
             bound = (isinstance(specification, dict)
@@ -1221,9 +1230,16 @@ def reconcile_media_targets(target_specs, *, schemas: WholeAppSchemas,
                 row["specificationReadiness"] = prepared["specificationReadiness"]
                 if prepared["specificationReadiness"] == "READY":
                     spec_key = prepared["compatibilityKey"]
+                    if "compatibilityContext" in target:
+                        spec_key = _hash({"material": spec_key, "context": target["compatibilityContext"]})
                     row["compatibilityKey"] = spec_key
+                    row["specificationDigest"] = prepared["useBindingDigest"]
+                    row["audioUtterances"] = (len(specification["turns"])
+                                               if target["modality"] == "audio" else None)
+                    row["renderingOrigin"] = specification.get("renderingOrigin")
                     row["useBindingDigest"] = _hash({"requirement": key,
-                                                    "binding": prepared["useBindingDigest"]})
+                        "binding": prepared["useBindingDigest"],
+                        **({"context": target["useContext"]} if "useContext" in target else {})})
                     unique.setdefault(spec_key, specification)
             elif specification is not None:
                 row["specificationReadiness"] = "BLOCKED"

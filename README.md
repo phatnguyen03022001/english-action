@@ -230,3 +230,13 @@ media specifications and actual asset verification remain distinct gates.
 No curriculum preparation, reconciliation or synthetic qualification authorizes
 production or publication. Private callers own immutable source resolution and
 all inventory/admission evidence.
+
+The curriculum `mediaDemand` report distinguishes conditional group-floor and
+membership-expanded Knowledge/Learning Content/Exercise requirements. It uses
+the same modality selection rules and exact DATA-04 preparations as the
+producer, including exact lexical sense identity for images and reviewed form
+bindings for pronunciation. It unions compatible material keys, preserves
+consumer-specific use digests, and keeps unverified asset supply separate from
+ready specifications. Only independently authenticated, current exact-use
+admissions can reduce compatible asset shortfalls; TEST_ONLY admissions reduce
+simulated shortfalls only. No rendering or synthesis is performed.

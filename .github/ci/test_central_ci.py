@@ -768,6 +768,22 @@ class RecoveryTests(unittest.TestCase):
         invalid.pop("curriculum_enforcement_product_revision")
         with self.assertRaises(ci.Blocked):
             ci.revision_targets(invalid, history)
+        correction = "8901234567"*4
+        history.append(correction)
+        self.target.update(curriculum_media_fix_from=correction, curriculum_media_fix_pin="8"*40)
+        corrected = ci.revision_targets(self.target, history)
+        self.assertEqual([corrected[k]["pin"] for k in history[:-1]],
+                         [enforced[k]["pin"] for k in history[:-1]])
+        self.assertEqual(corrected[correction]["pin"], "8"*40)
+        self.assertTrue(corrected[correction]["curriculum_media_fix_active"])
+        self.assertEqual(corrected[correction]["e02_product_revisions"], enforced[enforcement]["e02_product_revisions"])
+        declared = ci.historical_declared_pins(
+            {**self.target, "historical_pins": [[history[0], self.target["pin"]]]},
+            history, {v["pin"] for v in corrected.values()})
+        self.assertEqual(declared, {k:v["pin"] for k,v in corrected.items()})
+        for change in ({"curriculum_media_fix_from": enforcement}, {"curriculum_media_fix_pin": "7"*40}):
+            with self.assertRaises(ci.Blocked):
+                ci.revision_targets({**self.target, **change}, history)
 
     def test_contract_gap_unverified_new_product_revision_blocks_execution(self):
         self.contract_gap_target()
