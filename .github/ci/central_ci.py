@@ -249,6 +249,10 @@ def revision_targets(target, history):
     shared_fields = {"shared_quality_from", "shared_quality_pin"}
     catalog_fields = {"full_catalog_from", "full_catalog_pin"}
     multimodal_fields = {"multimodal_from", "multimodal_pin"}
+    production_target_fields = {"production_target_from", "production_target_pin"}
+    if production_target_fields.intersection(target):
+        if not production_target_fields.issubset(target) or not multimodal_fields.issubset(target):
+            raise Blocked("Incomplete production target adoption configuration")
     if multimodal_fields.intersection(target):
         if not multimodal_fields.issubset(target) or not catalog_fields.issubset(target):
             raise Blocked("Incomplete multimodal Foundation adoption configuration")
@@ -432,6 +436,14 @@ def revision_targets(target, history):
             raise Blocked("Multimodal Foundation adoption SHA or pin invalid")
         for sha in history[history.index(boundary):]:
             result[sha] = {**result[sha], "pin":pin, "multimodal_active":True}
+    if production_target_fields.issubset(target):
+        boundary = valid_sha(target["production_target_from"])
+        pin = valid_sha(target["production_target_pin"])
+        if (boundary not in history or history.index(boundary) <= history.index(target["multimodal_from"])
+                or pin == target["multimodal_pin"]):
+            raise Blocked("Production target adoption SHA or pin invalid")
+        for sha in history[history.index(boundary):]:
+            result[sha] = {**result[sha], "pin":pin}
     return result
 
 
@@ -491,7 +503,7 @@ def historical_declared_pins(target, history, public_history):
     if not isinstance(boundaries, list) or not boundaries:
         raise Blocked("Invalid historical pin boundaries")
     pairs = list(boundaries)
-    for name in ("e02", "e03", "e04", "e05", "int02", "int01", "int03", "contract_gap", "eligibility", "text_foundation", "text_foundation_audit", "shared_quality", "full_catalog", "multimodal"):
+    for name in ("e02", "e03", "e04", "e05", "int02", "int01", "int03", "contract_gap", "eligibility", "text_foundation", "text_foundation_audit", "shared_quality", "full_catalog", "multimodal", "production_target"):
         if f"{name}_from" in target:
             pairs.append([target[f"{name}_from"], target.get(f"{name}_pin")])
     previous = -1

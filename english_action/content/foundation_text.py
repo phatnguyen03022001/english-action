@@ -704,7 +704,7 @@ def allocate_multimodal_targets(plan, *, authority):
     first = plan["firstCohort"]
     _require(set(first["knowledgeRefs"]) == cohort_refs["01"], "MULTIMODAL_FIRST_COHORT_MISMATCH")
     pools = {p["pool"]: p for p in plan["pools"]}
-    return {
+    result = {
         "status": "CONDITIONAL_REQUIREMENT_PROJECTION_NOT_PRODUCTION_ORDER",
         "productCommit": authority.source_commit, "branches": branches,
         "quantities": sums, "poolRequirements": operation_rows,
@@ -758,3 +758,333 @@ def allocate_multimodal_targets(plan, *, authority):
                             for b in first["briefs"]).items())),
                         "enrichmentRule": "Resolve exact reviewed forms/senses; select useful separate audio/image knowledge uses without exposing recall keys. No additional exercise media demand or cohort authorization."},
     }
+    if "targetSelection" in plan:
+        _apply_production_target_selections(plan, result, operations, knowledge_groups, keys_for, dimensions)
+    return result
+
+
+def _apply_production_target_selections(plan, result, operations, knowledge_groups, keys_for, dimensions):
+    """Resolve explicit Factory planning decisions, without materializing sources/assets.
+
+    Historical plans without targetSelection retain the original projection.
+    Planning references are not canonical IDs; producer readiness and use/asset
+    verification remain the responsibility of the existing media contracts.
+    """
+    from collections import defaultdict
+    import re
+
+    from .whole_app import select_media_target
+
+    selection = plan["targetSelection"]
+    knowledge = plan["knowledgeRequirements"]
+    decisions = selection["knowledge"]
+    op_decisions = selection["operations"]
+    _require(set(decisions) == set(knowledge) and set(op_decisions) == set(operations),
+             "TARGET_SELECTION_COVERAGE_MISMATCH")
+    _require(selection["status"] == "CONDITIONAL_PLANNING_SPECIFICATIONS_NOT_INVENTORY_OR_PRODUCTION_AUTHORIZATION",
+             "TARGET_SELECTION_AUTHORITY_MISMATCH")
+    uses = defaultdict(list)
+    for op_id, op in operations.items():
+        for use in op["knowledgeUses"]:
+            uses[use["knowledgeRef"]].append({"operationId": op_id, "role": use["role"]})
+    roles = ("Required", "Strongly Recommended", "Receptive Exposure", "Optional Enrichment")
+    content_types = set(result["learningContent"]["types"])
+    safe_use = "SEPARATE_LEARNING_SUPPORT_NOT_PREANSWER_CUE_OR_HELD_OUT_FAMILY"
+    banned_prompt = re.compile(r"\b(vocabulary|flashcard|collection|series|set|batch|sheet|grid|collage|panel)\b",
+                               re.IGNORECASE)
+    image_demand = {}
+    for ref, row in decisions.items():
+        target = knowledge[ref]
+        _require(row["consumerUses"] == uses[ref] and bool(uses[ref]),
+                 "TARGET_SELECTION_CONSUMER_MISMATCH")
+        role = min((u["role"] for u in uses[ref]), key=roles.index)
+        support = row["support"]
+        _require(row["instructionalRole"] == role
+                 and row["text"] == {"Receptive Exposure": "NOT_APPLICABLE",
+                                     "Optional Enrichment": "OPTIONAL"}.get(role, "REQUIRED")
+                 and support["contentType"] in content_types
+                 and type(support["conditionalBindingSlots"]) is int
+                 and support["conditionalBindingSlots"] == int(role in roles[:2])
+                 and all(isinstance(support.get(k), str) and support[k].strip()
+                         for k in ("function", "sourceMembership", "acceptance")),
+                 "TARGET_SELECTION_KNOWLEDGE_SUPPORT_MISMATCH")
+        audio = row["audio"]
+        audio_ops = [u["operationId"] for u in uses[ref]
+                     if "audio" in operations[u["operationId"]]["sourceMode"].split("+")]
+        _require(audio["consumerAudioOperationRefs"] == audio_ops,
+                 "TARGET_SELECTION_AUDIO_CONSUMER_MISMATCH")
+        forms = target.get("requiredForms", [])
+        if forms:
+            _require(audio["requirement"] == "OPTIONAL" and audio["selected"] is True
+                     and audio["mode"] == "SEPARATE_FORM_REFERENCE"
+                     and audio["useBoundary"] == safe_use
+                     and [f["form"] for f in audio["formTargets"]] == forms,
+                     "TARGET_SELECTION_FORM_MISMATCH")
+            form_refs = {(r["id"], r["revision"]) for r in target["draftBindings"]["forms"]}
+            for form in audio["formTargets"]:
+                _require(form["conditionalSourceRef"] == {"knowledgeRef": ref, "form": form["form"]}
+                         and {(r["id"], r["revision"]) for r in form["draftFormRefs"]} <= form_refs
+                         and bool(form["preferredLocale"]) and bool(form["missingPrerequisites"])
+                         and select_media_target({"consumer": ref, "slot": form["form"], "modality": "audio",
+                                                  "requirement": "OPTIONAL", "selected": True})["generationDemand"],
+                         "TARGET_SELECTION_PRONUNCIATION_MISMATCH")
+        elif audio["mode"] == "VIA_SELECTED_CONSUMER_SOURCE":
+            _require(audio["requirement"] == "REQUIRED" and audio["selected"] is True
+                     and bool(audio_ops) and audio["acousticTarget"] == target["requirement"]
+                     and bool(audio["missingPrerequisites"]),
+                     "TARGET_SELECTION_ACOUSTIC_SOURCE_MISMATCH")
+        else:
+            _require(audio["mode"] == "NO_STANDALONE_AUDIO"
+                     and audio["requirement"] == "NOT_APPLICABLE" and audio["selected"] is False
+                     and not audio.get("formTargets"),
+                     "TARGET_SELECTION_AUDIO_DISPOSITION_INVALID")
+        image = row["image"]
+        _require(image["consumer"] == ref and image["slot"] == "learning-illustration"
+                 and image["modality"] == "image" and image["useBoundary"] == safe_use,
+                 "TARGET_SELECTION_IMAGE_USE_MISMATCH")
+        checked = select_media_target(image)
+        _require(checked["targetValidity"] == "PASS", "TARGET_SELECTION_IMAGE_INVALID")
+        image_demand[ref] = checked["generationDemand"]
+        if target["type"] == "lexical":
+            expected_senses = [{"id": r["id"], "revision": r["revision"]}
+                               for r in target["draftBindings"]["senses"]] if forms else []
+            _require(image["selected"] is True and image["requirement"] == "OPTIONAL"
+                     and image["semanticTarget"] == target["requirement"]
+                     and image["senseReference"] == {"planningRef": ref, "draftSenseRefs": expected_senses},
+                     "TARGET_SELECTION_SENSE_MISMATCH")
+        else:
+            _require(image["selected"] is False and image["requirement"] == "NOT_APPLICABLE"
+                     and image["classification"] == "NONE", "TARGET_SELECTION_NONLEXICAL_IMAGE_INVALID")
+        if image_demand[ref]:
+            _require(bool(forms) and image["renderingOrigin"] == "ai_pre_generated"
+                     and type(image["requiresPeople"]) is bool
+                     and all(isinstance(image.get(k), str) and image[k].strip()
+                             for k in ("usageContext", "confusableWith", "decisiveVisualCues",
+                                       "sceneDescription", "generationPrompt", "counterfactualContrast"))
+                     and not banned_prompt.search(image["generationPrompt"])
+                     and image["generationPrompt"].startswith(image["sceneDescription"])
+                     and image["generationPrompt"].endswith(
+                         "expressive natural pose, distinct character appearance" if image["requiresPeople"]
+                         else "object-only scene, no people, no hands")
+                     and all(image["acceptance"].get(k) for k in ("semantic", "context", "visual", "source")),
+                     "TARGET_SELECTION_IMAGE_BRIEF_INCOMPLETE")
+            if image["classification"] == "CONTEXTUAL":
+                _require("___" not in image["semanticAnchor"] and "___" in image["maskedAnchor"]
+                         and bool(image["contextualAddedValue"]),
+                         "TARGET_SELECTION_CONTEXTUAL_ANCHOR_INCOMPLETE")
+        else:
+            _require(bool(image.get("reason")) and not image.get("generationPrompt"),
+                     "TARGET_SELECTION_NONE_HAS_GENERATION_INPUT")
+
+    def summarize_refs(refs, summary):
+        typed = [r for r in refs if knowledge[r].get("requiredForms")]
+        lexical = [r for r in refs if knowledge[r]["type"] == "lexical"]
+        bound, partial, unbound = 0, 0, 0
+        for ref in refs:
+            target = knowledge[ref]
+            bindings = target["draftBindings"]
+            if not isinstance(bindings, dict):
+                if bindings:
+                    bound += 1
+                else:
+                    unbound += 1
+            elif not any(bindings.values()):
+                unbound += 1
+            elif any(target["missingIdentityOrForm"].values()):
+                partial += 1
+            else:
+                bound += 1
+        def classes(keys):
+            return {k: sum(decisions[r]["image"]["classification"] == k for r in keys)
+                    for k in ("DIRECT", "CONTEXTUAL", "NONE")}
+        return {**summary, "imageClassificationCounts": classes(lexical),
+                "typedLexicalImageClassificationCounts": classes(typed),
+                "contrastOnlyLexicalRequirementKeys": len(lexical) - len(typed),
+                "knownCompleteDraftBindingRequirementKeys": bound,
+                "partialDraftBindingRequirementKeys": partial,
+                "noExactDraftBindingRequirementKeys": unbound,
+                "instructionalRoles": dict(sorted(Counter(decisions[r]["instructionalRole"] for r in refs).items())),
+                "textDispositions": dict(sorted(Counter(decisions[r]["text"] for r in refs).items())),
+                "audioDispositions": dict(sorted(Counter(decisions[r]["audio"]["requirement"] for r in refs).items())),
+                "selectedOptionalLexicalAudioFormBindings": sum(
+                    len(decisions[r]["audio"].get("formTargets", ())) for r in refs),
+                "lexicalAudioFormBindingsWithDraftFormRef": sum(
+                    bool(f["draftFormRefs"]) for r in refs for f in decisions[r]["audio"].get("formTargets", ())),
+                "lexicalAudioFormBindingsWithoutDraftFormRef": sum(
+                    not f["draftFormRefs"] for r in refs for f in decisions[r]["audio"].get("formTargets", ())),
+                "sharedAcousticKnowledgeRequirementKeys": sum(
+                    decisions[r]["audio"]["mode"] == "VIA_SELECTED_CONSUMER_SOURCE" for r in refs),
+                "selectedOptionalAIImageTargets": sum(image_demand[r] for r in refs),
+                "conditionalLearningSupportBindingsByType": dict(sorted(Counter(
+                    decisions[r]["support"]["contentType"] for r in refs
+                    if decisions[r]["support"]["conditionalBindingSlots"]).items()))}
+
+    result["knowledge"]["all"] = summarize_refs(set(knowledge), result["knowledge"]["all"])
+    for dimension, groups in knowledge_groups.items():
+        for key, refs in groups.items():
+            result["knowledge"][dimension][key] = summarize_refs(refs, result["knowledge"][dimension][key])
+    result["knowledge"]["canonicalTargetBoundary"] = (
+        "Each requirement has an exact planning reference and current admitted draft bindings where available; "
+        "resolve embedded claims, missing forms/sense/equivalence, compositional phrases and reviewed identity "
+        "reuse before determining distinct canonical record quantities. No new IDs or word-family membership inferred.")
+
+    # Source-binding slots are pre-reuse demand, not a distinct source count.
+    totals = defaultdict(Counter)
+    groups = {d: defaultdict(Counter) for d in (*dimensions, "byObjective", "byRole")}
+    source_counts = result["quantities"]["all"]
+    optional_origins = ("ai_pre_generated", "deterministic_static_png_svg")
+    for pool, base in zip(plan["pools"], result["poolRequirements"], strict=True):
+        op = operations[pool["operationId"]]
+        row = op_decisions[pool["operationId"]]
+        slots = row["sources"]
+        modes = op["sourceMode"].split("+")
+        n = pool["targetWithReserve"]
+        _require([s["sourceMode"] for s in slots] == modes
+                 and [s["slot"] for s in slots] == list(range(1, len(modes) + 1)),
+                 "TARGET_SELECTION_SOURCE_SLOT_MISMATCH")
+        c = Counter(exerciseFamilySlots=n)
+        for s in slots:
+            ty, m = s["contentType"], s["sourceMode"]
+            units = s["minimumConstituentUnits"]
+            _require(ty in content_types and type(units) is int and units > 0
+                     and s["text"] == "REQUIRED" and s["image"] == "NOT_APPLICABLE"
+                     and s["audio"] == ("REQUIRED" if m == "audio" else "NOT_APPLICABLE")
+                     and all(s.get(k) for k in ("sourceRequirement", "membership", "acceptance")),
+                     "TARGET_SELECTION_SOURCE_REQUIREMENT_INVALID")
+            c["sourceBindings:" + ty] += n
+            c["minimumConstituentUnits:" + ty] += n * units
+            if m == "audio":
+                audio_spec = s["audioSpecification"]
+                utterances = s["minimumSynthesisUnits"]
+                _require(type(utterances) is int and utterances >= 1
+                         and (ty != "dialogue" or utterances >= units)
+                         and audio_spec["provider"] == "edge-tts"
+                         and audio_spec["execution"] == "LOCAL_AUTHORING_ONLY"
+                         and all(audio_spec.get(k) for k in ("assembly", "accentVoice", "requiredInputs")),
+                         "TARGET_SELECTION_AUDIO_SPECIFICATION_INVALID")
+                c["requiredAudioSourceBindings"] += n
+                c["requiredAudioBindings:" + ty] += n
+                c["minimumRequiredSynthesisUnitBindings"] += n * utterances
+                if utterances > 1:
+                    c["minimumRequiredMultiUtteranceAssemblyBindings"] += n
+            else:
+                c["textSourceBindingSlots"] += n
+        _require(c["requiredAudioSourceBindings"] == base["requiredAudioSourceBindings"]
+                 and c["textSourceBindingSlots"] == base["textSourceBindingSlots"],
+                 "TARGET_SELECTION_SOURCE_DEMAND_MISMATCH")
+        if base["optionalReferenceAudioFamilySlots"]:
+            a = row["referenceAudio"]
+            _require(a["requirement"] == "OPTIONAL" and a["selected"] is True
+                     and a["sourceMode"] == "text+audio" and a["minimumSynthesisUnits"] >= 1
+                     and bool(a["sourceRequirement"]), "TARGET_SELECTION_REFERENCE_AUDIO_INVALID")
+            c["selectedOptionalReferenceAudioBindings"] += n
+            c["minimumOptionalReferenceSynthesisUnitBindings"] += n * a["minimumSynthesisUnits"]
+        if base["audioAlternativeFamilySlots"]:
+            a = row["audioAlternative"]
+            _require(a["requirement"] == "OPTIONAL" and a["selected"] is False
+                     and a["sourceMode"] == "audio" and bool(a["sourceRequirement"]),
+                     "TARGET_SELECTION_AUDIO_ALTERNATIVE_INVALID")
+            c["unselectedAudioReplacementSlots"] += n
+        if base["imageAlternativeFamilySlots"]:
+            v = row["imageAlternative"]
+            _require(v["requirement"] == "OPTIONAL" and v["selected"] is False
+                     and v["renderingOrigin"] in optional_origins and "image" in v["sourceMode"].split("+")
+                     and all(v.get(k) for k in ("semanticTarget", "sourceRequirement", "acceptance")),
+                     "TARGET_SELECTION_VISUAL_ALTERNATIVE_INVALID")
+            c["unselectedVisualReplacementSlots:" + v["renderingOrigin"]] += n
+        feedback = row["feedback"]
+        _require(type(feedback["optionalTextModelResponseSelected"]) is bool
+                 and bool(feedback["practiceOrIndependent"]) and bool(feedback["selfReview"]),
+                 "TARGET_SELECTION_FEEDBACK_INVALID")
+        if pool["role"] == "self_review":
+            c["selfReviewChecklistBindings"] += n
+            if feedback["optionalTextModelResponseSelected"]:
+                c["selectedOptionalTextModelResponseBindings"] += n
+        else:
+            c["postAttemptExplanationBindings"] += n
+        totals["all"].update(c)
+        for dimension, key in zip(dimensions, keys_for(op), strict=True):
+            groups[dimension][key].update(c)
+        groups["byObjective"][op["objective"]].update(c)
+        groups["byRole"][pool["role"]].update(c)
+    total = totals["all"]
+    _require(total["exerciseFamilySlots"] == source_counts["exerciseFamilySlots"]
+             and total["requiredAudioSourceBindings"] == source_counts["requiredAudioSourceBindings"]
+             and total["textSourceBindingSlots"] == source_counts["textSourceBindingSlots"]
+             and total["unselectedAudioReplacementSlots"] == source_counts["audioAlternativeFamilySlots"]
+             and sum(total["unselectedVisualReplacementSlots:" + k] for k in optional_origins)
+                 == source_counts["imageAlternativeFamilySlots"]
+             and total["selectedOptionalReferenceAudioBindings"] == source_counts["optionalReferenceAudioFamilySlots"],
+             "TARGET_SELECTION_AGGREGATE_MISMATCH")
+    for branch in result["branches"]:
+        groups["byBranch"][branch["recipe"] + "/" + branch["branch"]]
+    def render(c):
+        scalar_keys = ("exerciseFamilySlots", "textSourceBindingSlots", "requiredAudioSourceBindings",
+                       "minimumRequiredSynthesisUnitBindings", "minimumRequiredMultiUtteranceAssemblyBindings",
+                       "selectedOptionalReferenceAudioBindings",
+                       "minimumOptionalReferenceSynthesisUnitBindings", "unselectedAudioReplacementSlots",
+                       "postAttemptExplanationBindings", "selfReviewChecklistBindings",
+                       "selectedOptionalTextModelResponseBindings")
+        by_prefix = lambda prefix, keys: {k: c[prefix + ":" + k] for k in sorted(keys)}
+        return {**{k: c[k] for k in scalar_keys},
+                "exerciseSourceBindingSlotsByType": by_prefix("sourceBindings", content_types),
+                "minimumConstituentUnitsByType": by_prefix("minimumConstituentUnits", content_types),
+                "requiredAudioSourceBindingSlotsByType": by_prefix("requiredAudioBindings", content_types),
+                "unselectedVisualReplacementSlotsByOrigin": by_prefix("unselectedVisualReplacementSlots", optional_origins)}
+    allocation = {"all": render(total), **{d: {k: render(c) for k, c in sorted(g.items())}
+                                         for d, g in groups.items()}}
+    result["targetAllocation"] = allocation
+    learning = result["learningContent"]
+    learning["byTypeTargets"] = allocation["all"]["exerciseSourceBindingSlotsByType"]
+    learning["knowledgeSupportBindingSlotsByType"] = result["knowledge"]["all"]["conditionalLearningSupportBindingsByType"]
+    learning["selection"] = (
+        "Selected source slots and minimum constituent units are pre-reuse demand; knowledge-support bindings, "
+        "post-attempt explanation/checklist bindings and optional textual exemplars may be embedded or satisfied "
+        "by compatible sources. Unique sources require exact reviewed membership/revision and role/exposure "
+        "compatibility. See targetSelection for the source briefs and conditional assumptions.")
+    learning["feedbackBindingSlots"] = {k: total[k] for k in ("postAttemptExplanationBindings",
+        "selfReviewChecklistBindings", "selectedOptionalTextModelResponseBindings")}
+    summary = result["knowledge"]["all"]
+    assets = result["assetDemand"]
+    audio_forms = summary["selectedOptionalLexicalAudioFormBindings"]
+    images = summary["selectedOptionalAIImageTargets"]
+    assets.update(
+        minimumAudioUtteranceBindingSlotsBeforeReuse=total["minimumRequiredSynthesisUnitBindings"],
+        optionalLexicalFormAudioBindings=audio_forms,
+        optionalReferenceAudioBindings=total["selectedOptionalReferenceAudioBindings"],
+        minimumSelectedSynthesisUnitBindingsBeforeReuse=total["minimumRequiredSynthesisUnitBindings"]
+            + total["minimumOptionalReferenceSynthesisUnitBindings"] + audio_forms,
+        aiImageTargets=images, deterministicImageTargets=0,
+        unselectedVisualReplacementSlotsByOrigin=allocation["all"]["unselectedVisualReplacementSlotsByOrigin"],
+        generationRequirementBindingSlots=total["requiredAudioSourceBindings"]
+            + total["selectedOptionalReferenceAudioBindings"] + audio_forms + images,
+        readySpecificationsAdmittedByPlan=0,
+        conditionalSpecificationBindingsAwaitingReviewedInputs=total["requiredAudioSourceBindings"]
+            + total["selectedOptionalReferenceAudioBindings"] + audio_forms + images,
+        minimumRequiredMultiUtteranceAssemblyBindings=total["minimumRequiredMultiUtteranceAssemblyBindings"],
+        countBoundary="Conditional bindings, not unique missing specifications or assets. Exact canonical/source "
+            "membership, reviewed pronunciations, speaker turns, voice/config, semantic/renderer inputs, compatibility "
+            "and actual asset evidence must resolve before unique counts. Reconcile reviewed specifications through "
+            "prepare_media_specification/reconcile_media_targets and actual outputs through verify_media.")
+    first = result["firstCohort"]
+    refs = set(plan["firstCohort"]["knowledgeRefs"])
+    first["knowledge"] = summarize_refs(refs, first["knowledge"])
+    first["targetAllocation"] = allocation["byCohort"]["01"]
+    for row in first["knowledgeMediaSelectionTargets"]:
+        ref = row["knowledgeRef"]
+        decision = decisions[ref]
+        image = decision["image"]
+        row.update(audio=decision["audio"]["requirement"],
+                   image=image["requirement"] if image_demand[ref] else "NOT_APPLICABLE",
+                   imageClassification=image["classification"], imageGenerationDemand=image_demand[ref],
+                   selectionRef=ref, useBoundary=safe_use)
+    for row, brief in zip(first["briefs"], plan["firstCohort"]["briefs"], strict=True):
+        _require(row["briefId"] == brief["briefId"], "TARGET_SELECTION_RC01_BRIEF_MISMATCH")
+        row.update(conditionalSourceRef=brief["briefId"],
+                   knowledgeRefs=[u["knowledgeRef"] for u in brief["knowledgeUses"]],
+                   role=next(p["role"] for p in plan["pools"] if p["pool"] == brief["pool"]),
+                   optionalAssessmentMediaSelected=False)
+    first["enrichmentRule"] = (
+        "Selected knowledge references and semantic briefs are separate learning support, never pre-answer "
+        "or held-out cues. The exact 24 RC01 exercise briefs remain text-only and PLANNED_NOT_AUTHORED.")
+    result["status"] = "CONDITIONAL_TARGET_SELECTION_PROJECTION_NOT_PRODUCTION_ORDER"
