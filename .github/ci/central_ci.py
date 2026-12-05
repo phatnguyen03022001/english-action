@@ -250,6 +250,11 @@ def revision_targets(target, history):
     catalog_fields = {"full_catalog_from", "full_catalog_pin"}
     multimodal_fields = {"multimodal_from", "multimodal_pin"}
     production_target_fields = {"production_target_from", "production_target_pin"}
+    curriculum_fields = {"curriculum_enforcement_from", "curriculum_enforcement_pin",
+                         "curriculum_enforcement_product_revision"}
+    if curriculum_fields.intersection(target):
+        if not curriculum_fields.issubset(target) or not production_target_fields.issubset(target):
+            raise Blocked("Incomplete curriculum enforcement adoption configuration")
     if production_target_fields.intersection(target):
         if not production_target_fields.issubset(target) or not multimodal_fields.issubset(target):
             raise Blocked("Incomplete production target adoption configuration")
@@ -444,6 +449,17 @@ def revision_targets(target, history):
             raise Blocked("Production target adoption SHA or pin invalid")
         for sha in history[history.index(boundary):]:
             result[sha] = {**result[sha], "pin":pin}
+    if curriculum_fields.issubset(target):
+        boundary = valid_sha(target["curriculum_enforcement_from"])
+        pin = valid_sha(target["curriculum_enforcement_pin"])
+        product = valid_sha(target["curriculum_enforcement_product_revision"])
+        if (boundary not in history or history.index(boundary) <= history.index(target["production_target_from"])
+                or pin == target["production_target_pin"]
+                or product in result[boundary]["e02_product_revisions"]):
+            raise Blocked("Curriculum enforcement adoption SHA, pin or Product revision invalid")
+        for sha in history[history.index(boundary):]:
+            result[sha] = {**result[sha], "pin": pin, "curriculum_enforcement_active": True,
+                           "e02_product_revisions": [*result[sha]["e02_product_revisions"], product]}
     return result
 
 
@@ -503,7 +519,7 @@ def historical_declared_pins(target, history, public_history):
     if not isinstance(boundaries, list) or not boundaries:
         raise Blocked("Invalid historical pin boundaries")
     pairs = list(boundaries)
-    for name in ("e02", "e03", "e04", "e05", "int02", "int01", "int03", "contract_gap", "eligibility", "text_foundation", "text_foundation_audit", "shared_quality", "full_catalog", "multimodal", "production_target"):
+    for name in ("e02", "e03", "e04", "e05", "int02", "int01", "int03", "contract_gap", "eligibility", "text_foundation", "text_foundation_audit", "shared_quality", "full_catalog", "multimodal", "production_target", "curriculum_enforcement"):
         if f"{name}_from" in target:
             pairs.append([target[f"{name}_from"], target.get(f"{name}_pin")])
     previous = -1
@@ -864,6 +880,12 @@ def verify(repo, sha, target, suite, token):
                 path = integration / "test_multimodal_foundation.py"
                 if not path.is_file() or path.is_symlink() or path.parent.is_symlink():
                     raise Blocked("Required multimodal Foundation regression unavailable; details redacted")
+            if target.get("curriculum_enforcement_active"):
+                for path in (integration / "test_curriculum_contract.py",
+                             source / "tools" / "foundation_authority.py",
+                             engine / "english_action" / "content" / "foundation_authority.py"):
+                    if not path.is_file() or path.is_symlink() or path.parent.is_symlink():
+                        raise Blocked("Required curriculum enforcement implementation unavailable; details redacted")
             for n, revision in enumerate(target["e02_product_revisions"]):
                 product = root / f"product-authority-{n}"
                 checkout("english", valid_sha(revision), product, token)
@@ -890,6 +912,7 @@ def verify(repo, sha, target, suite, token):
         int03_command = None
         private_command = None
         eligibility_command = None
+        curriculum_command = None
         if suite == "spec-validation":
             spec_command = [str(python), "-m", "english_action.english.spec_validate",
                             "--root", str(source)]
@@ -937,6 +960,10 @@ def verify(repo, sha, target, suite, token):
                 eligibility_command = [str(python), "-m", "unittest", "discover",
                                        "-s", "tests/integration", "-p", "test_factory_n2_eligibility.py", "-v"]
                 commands.append(eligibility_command)
+            if repo == "english-content" and target.get("curriculum_enforcement_active"):
+                curriculum_command = [str(python), "-m", "unittest", "discover",
+                                      "-s", "tests/integration", "-p", "test_curriculum_contract.py", "-v"]
+                commands.append(curriculum_command)
             private_command = [str(python), "-m", "unittest", "discover",
                                "-s", "tests/integration", "-p", "test_*.py", "-v"]
             commands.append(private_command)
@@ -958,14 +985,14 @@ def verify(repo, sha, target, suite, token):
                  if (args is private_command or args is e02_command or args is e03_command
                      or args is e05_command or args is int02_command
                      or args is int01_command or args is int03_command
-                     or args is eligibility_command) and product_roots else env),
+                     or args is eligibility_command or args is curriculum_command) and product_roots else env),
             test_counts=counts if args[1:3] == ["-m", "unittest"] else None,
             expected_tests=(9 if args is regression_command
                             else (12 if target.get("eligibility_active") else 11 if target.get("contract_gap_active") else 8) if args is e02_command
                             else 21 if args is e03_command or args is e04_command
                             else 23 if args is e05_command else 6 if args is int02_command
                             else 12 if args is int01_command else 18 if args is int03_command
-                            else 6 if args is eligibility_command else None),
+                            else 6 if args is eligibility_command else 23 if args is curriculum_command else None),
         ) for args in commands]
         if counts:
             print(json.dumps({"repository": f"{CONFIG['owner']}/{repo}",

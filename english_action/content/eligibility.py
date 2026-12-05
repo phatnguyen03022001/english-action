@@ -410,6 +410,16 @@ def _foundation_qa_findings(item, packet, evaluation, blind):
     if "family" in packet:
         if not finding(checks.get("familyEquivalence"), packet.get("family")):
             return False
+    curriculum = item["content"].get("curriculumContract")
+    if curriculum is not None:
+        # An authenticated reviewer must judge each distinct semantic claim;
+        # matching a hash or declaring that a construction has the same type is
+        # not evidence that it realizes the target.
+        for key in ("semanticTarget", "member", "membership", "supportTargets",
+                    "prerequisites", "learningContent", "evaluationCriteria", "curriculumContext",
+                    "mediaReconciliation", "exposureHistory"):
+            if not finding(checks.get("curriculum:" + key), curriculum[key]):
+                return False
     shared = item["content"].get("sharedSources", [])
     media = item["content"].get("mediaSpecifications", [])
     if shared and not finding(checks.get("sharedSourceReview"), shared):
@@ -520,7 +530,13 @@ def _foundation_qa_findings(item, packet, evaluation, blind):
 def _foundation_claim_digests(item, packet):
     core, answer = item["content"]["item"], item["content"]["answerSpec"]
     # Bind material assertions and reviewed response alternatives separately.
-    return {**{"/content/" + k: _hash(item["content"][k])
+    return {**{"/content/curriculumContract/" + k: _hash(v)
+                for k, v in item["content"].get("curriculumContract", {}).items()
+                if k in {"binding", "authority", "semanticTarget", "member", "membership",
+                         "supportTargets", "prerequisites", "membershipDigest", "learningContent",
+                         "evaluationCriteria", "curriculumContext", "mediaPreparation", "mediaReconciliation",
+                         "exposureHistory"}},
+            **{"/content/" + k: _hash(item["content"][k])
                 for k in ("sharedSources", "mediaSpecifications") if k in item["content"]},
             **({"/sourceModalities": _hash(packet["sourceModalities"])} if "sourceModalities" in packet else {}),
             **{"/content/item/" + k: _hash(core[k]) for k in
@@ -550,8 +566,13 @@ def prepare_foundation_text_review(snapshot, *, verify_snapshot):
     digest = draft["snapshotDigest"]
     if (digest != _hash({k: v for k, v in draft.items() if k != "snapshotDigest"})
             or draft["status"] != "HOLD" or draft["publicationEligible"] is not False
-            or draft["validation"]["status"] != "PASS"
-            or draft["role"] not in ("practice", "independent")
+            or (draft["validation"]["status"] != "PASS" and not (
+                "curriculumContract" in draft and draft["validation"]["status"] == "BLOCKED"
+                and not draft["validation"].get("truncated")
+                and draft["validation"]["diagnostics"]
+                and all(d["status"] == "BLOCKED" and d["code"].startswith("MEDIA_")
+                        for d in draft["validation"]["diagnostics"])))
+            or draft["role"] not in (("practice", "independent", "self_review") if "curriculumContract" in draft else ("practice", "independent"))
             or draft["correctionRoundsUsed"] != draft["revision"] - 1
             or not isinstance(draft["provenance"].get("currentAuthoring"), dict)):
         raise ValueError("FACTORY_SNAPSHOT_INVALID")
@@ -621,10 +642,12 @@ def prepare_foundation_text_review(snapshot, *, verify_snapshot):
             or snapshot["policyAuthority"]["commit"] != snapshot["productAuthority"]["commit"]):
         raise ValueError("FACTORY_CONSTRUCT_MISMATCH")
     if draft["role"] == "independent" and (draft.get("contractVersion") != "foundation-text/v2"
-            or scope == "text_source_preparation" or branch in ("extended_text","speech_response")
+            or (scope == "text_source_preparation" and "curriculumContract" not in draft) or branch in ("extended_text","speech_response")
             or not independent_family_valid(draft["recipe"], answer["answer"], draft.get("family"))):
         raise ValueError("INDEPENDENT_FAMILY_INVALID")
     content = {"item": core, "answerSpec": answer}
+    if "curriculumContract" in draft:
+        content["curriculumContract"] = deepcopy(draft["curriculumContract"])
     if shared:
         content["sharedSources"] = shared
     if media:
@@ -644,6 +667,8 @@ def prepare_foundation_text_review(snapshot, *, verify_snapshot):
                            **{k: answer["answer"][k] for k in ("options", "tokens") if k in answer["answer"]}},
               "factoryBindingDigest": item["factoryBindingDigest"], "role": draft["role"],
               "productAuthority": snapshot["productAuthority"], "policyAuthority": snapshot["policyAuthority"]}
+    if "curriculumContract" in draft:
+        packet["curriculumContractDigest"] = _hash(draft["curriculumContract"])
     if shared:
         packet["stimulus"]["sharedSources"] = shared
     if media:
@@ -702,6 +727,28 @@ def assess_foundation_text(snapshot, *, verify_snapshot=None, **evidence):
         result["reasons"] = sorted(set(result["reasons"] + ["LEGACY_CONTRACT_REQUIRES_REQUALIFICATION"]))
     if not _trusted(verify_snapshot, snapshot=deepcopy(snapshot)):
         return _invalid_snapshot({"useScope": "foundation_text"})
+    curriculum = snapshot["draft"].get("curriculumContract")
+    if curriculum is not None:
+        if snapshot["draft"]["role"] == "independent" and curriculum["exposureHistory"]["status"] != "UNSEEN":
+            result["outcome"] = "HOLD" if result["outcome"] != "REJECTED" else "REJECTED"
+            result["consumerSnapshot"] = None
+            result["reasons"] = sorted(set(result["reasons"] + ["CURRICULUM_EXPOSURE_EVIDENCE_UNRESOLVED"]))
+        media = curriculum["mediaReconciliation"]["counts"]
+        if media["missingSpecifications"] or media["blockedTargets"]:
+            result["outcome"] = "HOLD" if result["outcome"] != "REJECTED" else "REJECTED"
+            result["consumerSnapshot"] = None
+            result["reasons"] = sorted(set(result["reasons"] + ["CURRICULUM_MEDIA_SPECIFICATION_UNRESOLVED"] +
+                [d for p in curriculum["mediaPreparation"] for d in p["diagnostics"]]))
+        if snapshot["draft"]["validation"]["status"] == "BLOCKED":
+            result["outcome"] = "HOLD" if result["outcome"] != "REJECTED" else "REJECTED"
+            result["consumerSnapshot"] = None
+            result["reasons"] = sorted(set(result["reasons"] +
+                [d["code"] for d in snapshot["draft"]["validation"]["diagnostics"]]))
+        technical = result["outcome"]
+        result["curriculumReview"] = {"status": "SUPPORTED" if technical == "ELIGIBLE" else technical,
+                                      "reasons": list(result["reasons"]),
+                                      "contractDigest": _hash(curriculum),
+                                      "productionAuthorized": False}
     if handoff["binding"]["useScope"] == "foundation_text_source_preparation":
         preparation = result["consumerSnapshot"]
         if preparation is not None:
@@ -710,6 +757,15 @@ def assess_foundation_text(snapshot, *, verify_snapshot=None, **evidence):
         result["consumerSnapshot"] = None
         result["outcome"] = "HOLD"
         result["reasons"] = sorted(set(result["reasons"] + ["FINAL_ACTIVITY_MEDIA_OR_USE_UNVERIFIED"]))
+    if snapshot["draft"].get("evidenceScope") == "TEST_ONLY" and result["consumerSnapshot"] is not None:
+        result["consumerSnapshot"]["evidenceScope"] = "TEST_ONLY"
+    if "curriculumContract" in snapshot["draft"]:
+        if result["outcome"] != "REJECTED":
+            result["outcome"] = "HOLD"
+        result["consumerSnapshot"] = None
+        result.pop("textPreparation", None)
+        result["reasons"] = sorted(set(result["reasons"] + ["CURRICULUM_PRODUCTION_NOT_AUTHORIZED"] +
+            (["CURRICULUM_SEMANTIC_REVIEW_REQUIRED"] if result["curriculumReview"]["status"] != "SUPPORTED" else [])))
     return result
 
 

@@ -11,7 +11,7 @@ from math import ceil
 from .contracts import validate_dataset
 from .ledger import state_valid
 from .spawn import _hash
-from .whole_app import validate_whole_app
+from .whole_app import validate_whole_app, prepare_media_specification, reconcile_media_targets
 from .whole_app_semantics import reviewed_blank_sets
 
 # Frozen legacy materialization surface; expanded drafts use reviewed authority.
@@ -298,19 +298,403 @@ def _materialize_sources(brief, recipe_contract, kind, item_ref, shared_index):
     return sources, bindings, extra, modes, scope
 
 
-def produce_text_cohort(briefs, *, ledger, lexical_schemas, schemas, authority, historical=False):
-    """Materialize exact revision-bound core/AnswerSpec drafts, never publish."""
+def _curriculum_member(dep, index, group=None):
+    record = index.get(dep.get("id"))
+    _require(record is not None and record.get("lifecycleStatus") == "active"
+             and record["revision"] == dep.get("revision")
+             and _hash(record) == dep.get("recordDigest"),
+             "CURRICULUM_MEMBER_REVISION_MISMATCH")
+    _require(dep.get("role") in _ROLES, "CURRICULUM_MEMBER_ROLE_INVALID")
+    if group is not None:
+        kind = group["knowledgeType"]
+        prefix = dep["id"].split("_", 1)[0]
+        operation = record.get("operationKind")
+        compatible = {
+            "lexical": prefix in {"sns", "frm"},
+            "semantic": prefix in {"sns", "rel", "eqv"},
+            "collocation": prefix == "col",
+            "grammatical": prefix == "con" and operation == "grammar",
+            "morphological": prefix in {"mrf", "frm", "fam"},
+            "phonological": prefix == "frm" or (prefix == "con" and operation == "phonological"),
+            "orthographic": prefix == "frm" or (prefix == "con" and operation == "orthographic"),
+            "numerical": prefix in {"sns", "con"},
+            "discourse": prefix == "con" and operation == "discourse",
+            "pragmatic": prefix == "con" and operation == "pragmatic",
+            "contextual": prefix in {"sns", "con"},
+        }
+        _require(compatible.get(kind, False), "CURRICULUM_MEMBER_TYPE_MISMATCH")
+    return record
+
+
+def _frozen_curriculum_members(group, memberships, index):
+    row = memberships.get(group["targetRef"], {})
+    _require(isinstance(row, dict) and row.get("status") == "FROZEN"
+             and isinstance(row.get("members"), list) and row["members"]
+             and isinstance(row.get("prerequisites"), list)
+             and isinstance(row.get("selectionRationale"), str) and row["selectionRationale"].strip(),
+             "CURRICULUM_REQUIRED_MEMBERSHIP_UNRESOLVED")
+    members = {}
+    for dep in row["members"]:
+        _curriculum_member(dep, index, group)
+        _require(dep["role"] == "Required" and dep["id"] not in members,
+                 "CURRICULUM_REQUIRED_MEMBER_INVALID")
+        members[dep["id"]] = dep
+    prior = set()
+    for dep in row["prerequisites"]:
+        _curriculum_member(dep, index)
+        _require(dep["role"] == "Required", "CURRICULUM_PREREQUISITE_ROLE_INVALID")
+        _require(dep["id"] not in members and dep["id"] not in prior,
+                 "CURRICULUM_PREREQUISITE_IDENTITY_INVALID")
+        prior.add(dep["id"])
+    return members
+
+
+def _expanded_curriculum_pool(pool, spec, groups, memberships, index):
+    """Expand primary observations before assigning the independent role horizon.
+
+    Unresolved groups retain their conditional floor; no invented member IDs.
+    One exact required member per family is the conservative default until
+    compatible packing is independently admitted. Representative independent
+    groups keep one required observation rather than claiming every member.
+    """
+    role = pool["role"]
+    representative = set(spec["representativeIndependentGroupRefs"]) if role == "independent" else set()
+    templates = {}
+    for slot in pool["baseSlots"]:
+        templates.setdefault(slot["focusRef"], slot)
+    slots = []
+    for ref, template in templates.items():
+        members = (_frozen_curriculum_members(groups[ref], memberships, index)
+                   if ref in memberships and memberships[ref].get("status") == "FROZEN" else {})
+        if not members or ref in representative:
+            slots.append({**template, "memberId": None})
+        else:
+            slots.extend({**template, "memberId": member} for member in sorted(members))
+    if len(slots) <= len(pool["baseSlots"]):
+        # Preserve the approved group-floor ordering/source choices when there
+        # is no membership pressure beyond that floor.
+        pending = list(slots)
+        base_slots = []
+        for template in pool["baseSlots"]:
+            match = next((i for i, slot in enumerate(pending)
+                          if slot["focusRef"] == template["focusRef"]), None)
+            if match is None:
+                base_slots.append({**template, "memberId": None})
+            else:
+                base_slots.append({**template, "memberId": pending.pop(match)["memberId"]})
+        # A floor with spare capacity in another group may be reassigned to a
+        # required member in the expanded group, not count both.
+        for i in reversed(range(len(base_slots))):
+            if not pending:
+                break
+            slot = base_slots[i]
+            if slot["memberId"] is None and sum(s["focusRef"] == slot["focusRef"] for s in base_slots) > 1:
+                base_slots[i] = pending.pop(0)
+        _require(not pending, "CURRICULUM_MEMBER_SLOT_ASSIGNMENT_INVALID")
+    else:
+        base_slots = slots
+    reserve_count = ceil(len(base_slots) / .9) - len(base_slots)
+    templates = pool["reserveSlots"] or pool["baseSlots"]
+    reserve_slots = [{**templates[i % len(templates)], "memberId": None}
+                     for i in range(reserve_count)]
+    return {**pool, "opportunities": len(base_slots) * pool["opportunitiesPerFamily"],
+            "targetFamilies": len(base_slots), "missingFamilies": len(base_slots),
+            "reserveFamilies": reserve_count, "targetWithReserve": len(base_slots) + reserve_count,
+            "missingWithReserve": len(base_slots) + reserve_count,
+            "baseSlots": base_slots, "reserveSlots": reserve_slots}
+
+
+def _curriculum_brief(b, targets, memberships, index, schemas, authority):
+    from .foundation_authority import CurriculumTargets
+    _require(isinstance(targets, CurriculumTargets) and targets.authority == authority
+             and isinstance(memberships, dict), "CURRICULUM_AUTHORITY_REQUIRED")
+    closure = targets.closure
+    recipe, objective, branch = b["recipe"], b["objective"], b["response"]["interactionKind"]
+    selected = next((x for x in closure["positiveBranchObjectiveDispositions"]
+                     if (x["objective"], x["recipe"], x["branch"]) ==
+                     (objective, recipe, branch)), None)
+    _require(selected is not None, "CURRICULUM_BRANCH_UNSUPPORTED")
+    spec = selected["targetSpecification"]
+    _require(spec["recommended"], "CURRICULUM_BRANCH_NOT_SELECTED")
+    binding = b.get("curriculumBinding")
+    _require(isinstance(binding, dict) and set(binding) ==
+             {"groupRef", "pool", "phase", "slot", "memberId"}, "CURRICULUM_SLOT_BINDING_REQUIRED")
+    pool = next((p for p in spec["rolePools"] if p["pool"] == binding["pool"]), None)
+    _require(pool is not None and pool["role"] == b["role"], "CURRICULUM_ROLE_MISMATCH")
+    pair = next(x for x in closure["recipeObjectiveDispositions"]
+                if (x["objective"], x["recipe"]) == (objective, recipe))
+    groups = {g["targetRef"]: g for g in pair["targetGroups"]}
+    pool = _expanded_curriculum_pool(pool, spec, groups, memberships, index)
+    phase, slot = binding["phase"], binding["slot"]
+    _require(phase in {"base", "reserve"} and type(slot) is int and
+             0 <= slot < len(pool[phase + "Slots"]), "CURRICULUM_SLOT_INVALID")
+    target = pool[phase + "Slots"][slot]
+    ref = binding["groupRef"]
+    _require(target["focusRef"] == ref, "CURRICULUM_SLOT_TARGET_MISMATCH")
+    _require(isinstance(b.get("sourceInputs"), list) and
+             [s.get("modality") for s in b["sourceInputs"]] == target["sourceMode"].split("+"),
+             "CURRICULUM_SLOT_SOURCE_MISMATCH")
+    answer = b["answer"]
+    is_open = (branch in {"extended_text", "speech_response"}
+               or answer.get("reviewMode") == "self_review")
+    _require(is_open == (spec["mode"] == "self_review"), "CURRICULUM_RESPONSE_MODE_MISMATCH")
+    if answer.get("relationMode") == "adjacency":
+        raise ValueError("CURRICULUM_PARTIAL_CREDIT_UNVERIFIED")
+    _require(target["memberId"] in (None, binding["memberId"]), "CURRICULUM_MEMBER_SLOT_MISMATCH")
+    members = _frozen_curriculum_members(groups[ref], memberships, index)
+    member = members.get(binding["memberId"])
+    _require(member is not None and member in b["knowledge"], "CURRICULUM_MEMBER_BINDING_MISMATCH")
+    prerequisites = memberships[ref]["prerequisites"]
+    _require(all(dep in b["knowledge"] for dep in prerequisites), "CURRICULUM_PREREQUISITE_MISSING")
+    required_knowledge = {member["id"], *(d["id"] for d in prerequisites)}
+    for support in spec["supportGroupRefs"]:
+        support_members = _frozen_curriculum_members(groups[support], memberships, index)
+        _require(all(dep in b["knowledge"] for dep in support_members.values())
+                 and all(dep in b["knowledge"] for dep in memberships[support]["prerequisites"]),
+                 "CURRICULUM_SUPPORT_MEMBER_MISSING")
+        required_knowledge.update(support_members)
+        required_knowledge.update(d["id"] for d in memberships[support]["prerequisites"])
+    _require(all(dep["role"] != "Required" or dep["id"] in required_knowledge for dep in b["knowledge"]),
+             "CURRICULUM_REQUIRED_KNOWLEDGE_UNATTRIBUTED")
+    family = b.get("family")
+    _require(isinstance(family, dict) and all(isinstance(family.get(k), str) and family[k].strip()
+             for k in ("familyId", "solutionFamily", "stimulusFamily")),
+             "CURRICULUM_FAMILY_EQUIVALENCE_REQUIRED")
+    if b["role"] == "independent":
+        _require(independent_family_valid(recipe, answer, family), "INDEPENDENT_FAMILY_INVALID")
+    if b["role"] == "self_review":
+        _require(family.get("conditions") == "self_review", "CURRICULUM_RESPONSE_MODE_MISMATCH")
+    instruction = b.get("learningContent")
+    _require(isinstance(instruction, list) and bool(instruction), "CURRICULUM_INSTRUCTION_MISSING")
+    covered, contrasts = set(), set()
+    for row in instruction:
+        group_ref, member_id = row.get("groupRef"), row.get("memberId")
+        _require(group_ref in {ref, *spec["supportGroupRefs"]},
+                 "CURRICULUM_INSTRUCTION_TARGET_MISMATCH")
+        group_members = _frozen_curriculum_members(groups[group_ref], memberships, index)
+        _require(member_id in group_members and group_members[member_id] in b["knowledge"],
+                 "CURRICULUM_INSTRUCTION_TARGET_MISMATCH")
+        source = row.get("source")
+        _require(row.get("use") in {"explanation", "contextual_example", "contrastive_example",
+                                    "teaching_passage", "teaching_dialogue", "model_response", "remediation"}
+                 and isinstance(source, dict) and source.get("kind") == "stimulus"
+                 and source.get("lifecycle", {}).get("state") == "current"
+                 and row.get("sourceDigest") == _hash(source)
+                 and validate_whole_app([source], schemas=schemas, canonical_records=tuple(index.values()))["status"] == "PASS",
+                 "CURRICULUM_INSTRUCTION_SOURCE_INVALID")
+        if b["role"] == "independent":
+            teaching = row.get("family")
+            _require(isinstance(teaching, dict) and all(isinstance(teaching.get(k), str) and teaching[k].strip()
+                     for k in ("solutionFamily", "stimulusFamily")), "CURRICULUM_INSTRUCTION_EXPOSURE_UNVERIFIED")
+            _require(all(teaching[k] != family[k] for k in ("solutionFamily", "stimulusFamily")),
+                     "CURRICULUM_INDEPENDENT_SOLUTION_EXPOSED")
+            _require(all(source["content"] != x["content"] and
+                         source["provenance"]["sourceRef"] != x.get("sourceRef") for x in b["sourceInputs"]),
+                     "CURRICULUM_INDEPENDENT_SOURCE_EXPOSED")
+        covered.add((group_ref, member_id))
+        if row["use"] == "contrastive_example":
+            contrasts.add((group_ref, member_id))
+    _require((ref, member["id"]) in covered, "CURRICULUM_INSTRUCTION_MISSING")
+    _require(all((support, dep["id"]) in covered
+                 for support in spec["supportGroupRefs"] for dep in memberships[support]["members"]),
+             "CURRICULUM_SUPPORT_INSTRUCTION_MISSING")
+    # A contrastive teaching use is an explicit preparation obligation for
+    # these distinction types; its actual semantics still require review.
+    contrast_types = {"semantic", "grammatical", "morphological", "phonological", "orthographic"}
+    _require(all((g, m) in contrasts for g, m in covered if groups[g]["knowledgeType"] in contrast_types),
+             "CURRICULUM_CONTRASTIVE_INSTRUCTION_MISSING")
+    exposure = b.get("exposureHistory", {"status": "UNRESOLVED"})
+    _require(isinstance(exposure, dict) and exposure.get("status") in {"UNRESOLVED", "UNSEEN", "EXPOSED"},
+             "CURRICULUM_EXPOSURE_HISTORY_INVALID")
+    if b["role"] == "independent" and exposure["status"] == "EXPOSED":
+        raise ValueError("CURRICULUM_INDEPENDENT_SOLUTION_EXPOSED")
+    if exposure["status"] == "UNSEEN":
+        import re
+        _require(all(exposure.get(k) == family[k] for k in ("stimulusFamily", "solutionFamily"))
+                 and isinstance(exposure.get("historyDigest"), str)
+                 and re.fullmatch(r"[0-9a-f]{64}", exposure["historyDigest"]),
+                 "CURRICULUM_EXPOSURE_HISTORY_INVALID")
+    reviewed_membership = {k: deepcopy(memberships[k]) for k in [ref, *spec["supportGroupRefs"]]}
+    return {"authority": {"productRevision": targets.product_revision,
+                          "factoryRevision": targets.factory_revision, "planSHA256": targets.plan_sha256},
+            "binding": binding, "member": member, "prerequisites": prerequisites,
+            "semanticTarget": deepcopy(groups[ref]),
+            "supportTargets": [deepcopy(groups[k]) for k in spec["supportGroupRefs"]],
+            "membership": reviewed_membership, "membershipDigest": _hash(reviewed_membership),
+            "evaluationCriteria": {k: deepcopy(spec[k]) for k in
+                ("branchConstraint", "inputConstraint", "evaluation", "independence", "remediation",
+                 "learningContent", "modalities", "mode")},
+            "curriculumContext": deepcopy(pair["curriculumTarget"]),
+            "learningContent": instruction, "exposureHistory": deepcopy(exposure), "semanticReview": "REQUIRED",
+            "productionAuthorized": False, "evidenceScope": "TEST_ONLY"}
+
+
+def _curriculum_media(b, contract, item, answer, extras, canonical, schemas):
+    """Resolve required/selected uses against exact DATA-04 inputs, not assets."""
+    from .whole_app import _key
+
+    sources = [r for r in extras if r["kind"] == "stimulus"]
+    instruction = contract["learningContent"]
+    canonical_by_key = {}
+    for record in [*canonical, item, answer, *sources, *(r["source"] for r in instruction)]:
+        key = _key(record)
+        _require(key not in canonical_by_key or canonical_by_key[key] == record,
+                 "SHARED_SOURCE_REVISION_CONFLICT")
+        canonical_by_key[key] = record
+    current = tuple(canonical_by_key.values())
+    consumer = b["candidateId"] + "@" + str(b["revision"])
+    targets, preparations = [], []
+    def add(slot, modality, requirement, selected, binding, record, selection=None):
+        target = {"consumer": consumer, "slot": slot, "modality": modality,
+                  "requirement": requirement, "selected": selected}
+        if binding is not None:
+            target["sourceBinding"] = binding
+        if modality == "image" and selected:
+            selected_image = selection if selection is not None else (
+                record.get("production", {}) if record is not None else {})
+            target.update({k: selected_image[k] for k in ("classification", "semanticTarget", "semanticAnchor")
+                           if k in selected_image})
+        targets.append((target, record))
+        if record is not None:
+            preparations.append({"slot": slot, **prepare_media_specification(
+                record, schemas=schemas, canonical_records=current)})
+    # Existing producer has already materialized exact embedded/shared source
+    # bindings and the not-generated media specifications for these slots.
+    media = iter(r for r in extras if r["kind"] in {"audio_source", "image_source"})
+    for n, source in enumerate(b["sourceInputs"]):
+        modality = source["modality"]
+        if modality not in {"audio", "image"}:
+            continue
+        record = next(media)
+        if modality == "image":
+            origin = "ai_pre_generated" if b["recipe"] == "K3-30" else "deterministic_static_png_svg"
+            _require(record["renderingOrigin"] == origin, "CURRICULUM_IMAGE_ORIGIN_MISMATCH")
+        elif b["recipe"] == "K1-19":
+            _require(len(record["turns"]) >= 2, "CURRICULUM_AUDIO_TURN_DEFICIT")
+        add("exercise:" + str(n), modality, "REQUIRED", True, record["sourceBinding"], record)
+
+    # Knowledge references and instructional uses are separate consumer uses.
+    # They may share a compatible DATA-04 specification, but never inflate the
+    # exercise-source counts or imply a generated/verified asset.
+    groups = {g["targetRef"]: g for g in [contract["semanticTarget"], *contract["supportTargets"]]}
+    selected_inputs = {}
+    for row in b.get("mediaInputs", []):
+        _require(isinstance(row, dict) and row.get("scope") in {"knowledge", "learningContent"}
+                 and row.get("modality") in {"audio", "image"}
+                 and row.get("groupRef") in groups and isinstance(row.get("memberId"), str),
+                 "CURRICULUM_MEDIA_INPUT_INVALID")
+        key = (row["groupRef"], row["memberId"], row["scope"], row["modality"])
+        _require(key not in selected_inputs, "CURRICULUM_MEDIA_INPUT_DUPLICATE")
+        selected_inputs[key] = row
+    uses = {(r["groupRef"], r["memberId"]) for r in instruction}
+    for ref, member in sorted(uses):
+        group = groups[ref]
+        for scope in ("knowledge", "learningContent"):
+            for modality in ("audio", "image"):
+                requirement = group["modalityRequirements"][modality]
+                if scope == "learningContent":
+                    learning = contract["evaluationCriteria"]["modalities"]["learningContent"][modality]
+                    if modality == "audio" and learning == "REQUIRED":
+                        requirement = "REQUIRED"
+                    elif modality == "audio" and learning == "OPTIONAL" and requirement != "REQUIRED":
+                        requirement = "OPTIONAL"
+                    elif requirement != "REQUIRED" and learning == "NOT_APPLICABLE":
+                        requirement = "NOT_APPLICABLE"
+                key = (ref, member, scope, modality)
+                row = selected_inputs.pop(key, None)
+                if requirement == "NOT_APPLICABLE":
+                    _require(row is None, "CURRICULUM_MEDIA_NOT_APPLICABLE")
+                    continue
+                record = row.get("specification") if row else None
+                selection = row.get("selection") if row else None
+                selected = requirement == "REQUIRED" or row is not None
+                binding = record.get("sourceBinding") if isinstance(record, dict) else None
+                if record is not None:
+                    _require(isinstance(record, dict) and record.get("kind") == modality + "_source"
+                             and record.get("assetState") == "not_generated" and isinstance(binding, dict),
+                             "CURRICULUM_MEDIA_INPUT_INVALID")
+                    # The selected member and its exact reviewed source must
+                    # be present in the current dependency closure.
+                    if binding.get("binding") == "knowledge" and scope == "knowledge":
+                        members = {d["id"]: d for d in contract["membership"][ref]["members"] +
+                                   contract["membership"][ref]["prerequisites"]}
+                        target_ref = binding.get("ref", {})
+                        exact = members.get(target_ref.get("id"))
+                        _require(exact is not None and target_ref.get("revision") == exact["revision"],
+                                 "CURRICULUM_MEDIA_MEMBER_BINDING_MISMATCH")
+                        # A selected lexical sense may use its exact reviewed
+                        # form, but not a different entry/homograph in the group.
+                        lexical = {r["_id"]: r for r in canonical if "_id" in r}
+                        selected_member = lexical.get(member, {})
+                        selected_source = lexical.get(exact["id"], {})
+                        if selected_member.get("entryId") is not None:
+                            _require(selected_source.get("entryId") == selected_member["entryId"],
+                                     "CURRICULUM_MEDIA_MEMBER_BINDING_MISMATCH")
+                    elif binding.get("binding") == "shared":
+                        target_ref = binding.get("ref", {})
+                        _require(any(r["groupRef"] == ref and r["memberId"] == member
+                                     and r["source"]["id"] == target_ref.get("id")
+                                     and r["source"]["revision"] == target_ref.get("revision")
+                                     for r in instruction), "CURRICULUM_MEDIA_INSTRUCTION_BINDING_MISMATCH")
+                    else:
+                        raise ValueError("CURRICULUM_MEDIA_MEMBER_BINDING_MISMATCH")
+                    if modality == "image":
+                        if record.get("sourceFacts", {}).get("kind") in {"table", "chart_facts", "diagram_facts"}:
+                            _require(record["renderingOrigin"] == "deterministic_static_png_svg",
+                                     "CURRICULUM_IMAGE_ORIGIN_MISMATCH")
+                        else:
+                            _require(record["renderingOrigin"] == "ai_pre_generated",
+                                     "CURRICULUM_IMAGE_ORIGIN_MISMATCH")
+                add(":".join(key), modality, requirement, selected, binding, record, selection)
+    _require(not selected_inputs, "CURRICULUM_MEDIA_INPUT_UNATTRIBUTED")
+    result = reconcile_media_targets(targets, schemas=schemas, canonical_records=current)
+    return preparations, {"inputs": deepcopy(b.get("mediaInputs", [])),
+                          "targets": [t for t, _ in targets], **result}
+
+
+def produce_text_cohort(briefs, *, ledger, lexical_schemas, schemas, authority, historical=False,
+                        curriculum_targets=None, memberships=None, test_only=False, verify_replay=None):
+    """Materialize exact revision-bound drafts, never publish.
+
+    Historical serialization is not a permission to bypass the active targets.
+    Only the trusted immutable Factory replay adapter may reproduce old briefs.
+    Synthetic pre-R02 contract tests use an explicit, isolated fixture mode.
+    """
+    from .eligibility import _trusted
+
+    _require(isinstance(briefs, list) and bool(briefs), "EMPTY_COHORT")
+    if curriculum_targets is None:
+        _require((test_only is True and not historical
+                  and all(b.get("provenance", {}).get("currentAuthoring", {}).get("method") == "test-only"
+                          for b in briefs))
+                 or _trusted(verify_replay, briefs=deepcopy(briefs), authority=authority),
+                 "CURRICULUM_AUTHORITY_REQUIRED")
     _require(state_valid(ledger) and validate_dataset(
         ledger["records"], lexical_schemas, publication=False, publication_issue_limit=0)["valid"],
         "INVALID_LEDGER")
     index = {r["_id"]: {**r, "revision": r.get("revision", 1)} for r in ledger["records"]}
-    _require(isinstance(briefs, list) and bool(briefs), "EMPTY_COHORT")
     drafts, ids, shared_index = [], set(), {}
+    curriculum_slots = set()
     for brief in briefs:
         b = deepcopy(brief)
         recipe, objective, response = b["recipe"], b["objective"], b["response"]
         kind, mode = response["interactionKind"], response["variant"]
         expanded = "sourceInputs" in b
+        curriculum = None
+        if curriculum_targets is not None or "curriculumBinding" in b or "learningContent" in b:
+            _require(not historical, "CURRICULUM_HISTORICAL_MODE_INVALID")
+            curriculum = _curriculum_brief(b, curriculum_targets, memberships, index, schemas, authority)
+            binding = curriculum["binding"]
+            key = (binding["pool"], binding["phase"], binding["slot"])
+            _require(key not in curriculum_slots, "CURRICULUM_DUPLICATE_SLOT")
+            curriculum_slots.add(key)
+            for use in curriculum["learningContent"]:
+                source = use["source"]
+                identity = (source["id"], source["revision"])
+                _require(identity not in shared_index or shared_index[identity] == source,
+                         "SHARED_SOURCE_REVISION_CONFLICT")
+                shared_index[identity] = source
+            curriculum["evidenceScope"] = "TEST_ONLY" if test_only is True else "UNAUTHORIZED_PREPARATION"
         recipe_contract = authority.recipes.get(recipe)
         _require(recipe_contract is not None and kind in recipe_contract.branches
                  and mode in _VARIANTS.get(kind, ()), "PRODUCT_RECIPE_RESPONSE_MISMATCH")
@@ -330,7 +714,7 @@ def produce_text_cohort(briefs, *, ledger, lexical_schemas, schemas, authority, 
                  (recipe, kind) not in authority.objectives[objective].incompatible, "OBJECTIVE_MISMATCH")
         _require(type(b["revision"]) is int and b["revision"] >= 1
                  and type(b["correctionRoundsUsed"]) is int and 0 <= b["correctionRoundsUsed"] <= 2
-                 and b["role"] in ("practice", "independent"), "INVALID_DRAFT_LINEAGE")
+                 and b["role"] in (("practice", "independent", "self_review") if curriculum else ("practice", "independent")), "INVALID_DRAFT_LINEAGE")
         _require(all(isinstance(b[k], str) and b[k].strip() for k in
                      ("candidateId", "itemId", "answerId", "construct", "explanationVi", "sourceRef")),
                  "INVALID_BRIEF")
@@ -389,7 +773,7 @@ def produce_text_cohort(briefs, *, ledger, lexical_schemas, schemas, authority, 
         if expanded:
             sources, source_bindings, extra, modes, scope = _materialize_sources(
                 b, recipe_contract, kind, item_ref, shared_index)
-            _require(b["role"] != "independent" or scope == "text_activity", "INDEPENDENT_MEDIA_USE_INVALID")
+            _require(curriculum is not None or b["role"] != "independent" or scope == "text_activity", "INDEPENDENT_MEDIA_USE_INVALID")
             if recipe == "K1-16" and kind == "short_text" and b["answer"].get("normalization") == "dictation_words":
                 transcript = next(record["transcript"] for record in extra if record["kind"] == "audio_source")
                 _require(_dictation_words(b["answer"]["acceptedValues"][0]) == _dictation_words(transcript),
@@ -416,7 +800,13 @@ def produce_text_cohort(briefs, *, ledger, lexical_schemas, schemas, authority, 
         records = [item, spec, *extra]
         validation = validate_whole_app(records, schemas=schemas,
             canonical_records=tuple(index[k] for k in sorted(seen)), trusted_foundation_authorities=(authority,))
-        _require(validation["status"] == "PASS", str(validation["diagnostics"]))
+        media_blocked = (curriculum is not None and validation["status"] == "BLOCKED"
+                         and not validation["truncated"] and bool(validation["diagnostics"])
+                         and all(d["status"] == "BLOCKED" and d["code"] in {
+                             "MEDIA_ACOUSTIC_CONTROL_UNSUPPORTED", "MEDIA_SINGLE_UTTERANCE_UNSUPPORTED",
+                             "MEDIA_DIALOGUE_CONFIGURATION_UNSUPPORTED", "MEDIA_DIALOGUE_SPEAKERS_REQUIRED",
+                             "MEDIA_TRANSCRIPT_UNVERIFIED"} for d in validation["diagnostics"]))
+        _require(validation["status"] == "PASS" or media_blocked, str(validation["diagnostics"]))
         draft = {"candidateId": b["candidateId"], "revision": rev, "recipe": recipe,
                  "objective": objective, "construct": b["construct"], "role": b["role"],
                  "records": records, "provenance": b["provenance"],
@@ -432,8 +822,40 @@ def produce_text_cohort(briefs, *, ledger, lexical_schemas, schemas, authority, 
         if expanded:
             draft["qualificationScope"] = scope
             draft["sourceModalities"] = modes
+        if curriculum is not None:
+            prepared, reconciliation = _curriculum_media(b, curriculum, item, spec, extra,
+                tuple(index[k] for k in sorted(seen)), schemas)
+            curriculum["mediaPreparation"] = prepared
+            curriculum["mediaReconciliation"] = reconciliation
+            draft["curriculumContract"] = curriculum
+        if test_only is True:
+            draft["evidenceScope"] = "TEST_ONLY"
         draft["snapshotDigest"] = _hash(draft)
         drafts.append(draft)
+    if curriculum_targets is not None:
+        # Mechanical exact-content and reviewed-equivalence collision checks.
+        # Different text/UUID alone does not establish unseen status; the
+        # independent reviewer must additionally authenticate exposure history.
+        rows, independent = [], set()
+        for b in briefs:
+            fid = b["candidateId"]
+            rows.append({**b["family"], "reviewedFamilyId": b["family"]["familyId"],
+                         "familyId": fid, "sourceContentDigest": _hash([r["content"] for r in b["sourceInputs"]]),
+                         "sourceContentDigests": [_hash(r["content"]) for r in b["sourceInputs"]]})
+            if b["role"] == "independent":
+                independent.add(fid)
+            for n, use in enumerate(b["learningContent"]):
+                ident = f"{fid}:instruction:{n}"
+                values = use.get("family", {})
+                rows.append({"familyId": ident,
+                             "solutionFamily": values.get("solutionFamily", ident),
+                             "stimulusFamily": values.get("stimulusFamily", ident),
+                             "sourceContentDigest": _hash([use["source"]["content"]]),
+                             "sourceContentDigests": [_hash(use["source"]["content"])]})
+        components = group_exposure_families(rows)
+        for fid in independent:
+            _require(not any(other != fid and components[other] == components[fid]
+                             for other in components), "CURRICULUM_COHORT_EXPOSURE_CONFLICT")
     return drafts
 
 
@@ -454,7 +876,9 @@ def group_exposure_families(admitted_families):
         fid = row["familyId"]
         _require(isinstance(fid,str) and fid and fid not in parent, "FAMILY_ID_CONFLICT")
         parent[fid] = fid
-        for field in ("solutionFamily","stimulusFamily"):
+        for field in ("solutionFamily", "stimulusFamily", "reviewedFamilyId", "sourceContentDigest"):
+            if field not in row and field in {"reviewedFamilyId", "sourceContentDigest"}:
+                continue
             value = row[field]
             _require(isinstance(value,str) and value.strip(), "FAMILY_EQUIVALENCE_UNVERIFIED")
             key=(field,value)
@@ -463,6 +887,16 @@ def group_exposure_families(admitted_families):
                 parent[b]=a
             else:
                 seen[key]=fid
+        source_digests = row.get("sourceContentDigests", [])
+        _require(isinstance(source_digests, list) and all(isinstance(d, str) and d for d in source_digests),
+                 "FAMILY_EQUIVALENCE_UNVERIFIED")
+        for digest in source_digests:
+            key = ("sourceContentDigests", digest)
+            if key in seen:
+                a, b = sorted((root(fid), root(seen[key])))
+                parent[b] = a
+            else:
+                seen[key] = fid
     return {key:root(key) for key in sorted(parent)}
 
 
@@ -530,7 +964,7 @@ def allocate_demand(pools, *, capacity_groups=None):
              "missingFamilies": limits[p["pool"]]-len(assigned[p["pool"]])} for p in pools]
 
 
-def allocate_multimodal_targets(plan, *, authority):
+def allocate_multimodal_targets(plan, *, authority, historical=False):
     """Project conditional media *requirements*, not unique assets, from TASK 03.
 
     The caller supplies independently resolved Product authority. No source
@@ -539,6 +973,10 @@ def allocate_multimodal_targets(plan, *, authority):
     """
     from .foundation_authority import index_foundation_authorities
 
+    closure = plan.get("targetSelection", {}).get("curriculumClosure")
+    _require(historical is True and (closure is None or
+             closure.get("task") == "FOUNDATION-44-TASK-05-R01"),
+             "CURRICULUM_HISTORICAL_REPLAY_REQUIRED")
     _require(index_foundation_authorities((authority,)).get(authority.source_commit) is not None
              and plan["sourceAuthority"]["productCommit"] == authority.source_commit,
              "MULTIMODAL_AUTHORITY_UNVERIFIED")
@@ -1088,3 +1526,547 @@ def _apply_production_target_selections(plan, result, operations, knowledge_grou
         "Selected knowledge references and semantic briefs are separate learning support, never pre-answer "
         "or held-out cues. The exact 24 RC01 exercise briefs remain text-only and PLANNED_NOT_AUTHORED.")
     result["status"] = "CONDITIONAL_TARGET_SELECTION_PROJECTION_NOT_PRODUCTION_ORDER"
+
+
+
+def _reconcile_curriculum_capacity(targets, pools, contexts, groups, memberships, frozen,
+                                   index, inventory, scope, verify_inventory):
+    """Match independently authenticated, current eligible families to exact slots.
+
+    Use the existing maximum-compatible-capacity allocator, including its
+    transitive source/solution equivalence grouping. An admission authenticates
+    the existing quality decision, current snapshot, exact use compatibility,
+    and exposure history. It does not turn a proposed draft into eligible stock.
+    TEST_ONLY admissions can never affect the genuine allocation.
+    """
+    from datetime import datetime, timezone
+    from .eligibility import _fresh, _trusted, prepare_foundation_text_review
+
+    _require(scope in {"GENUINE", "TEST_ONLY"} and isinstance(inventory, (list, tuple)),
+             "CURRICULUM_INVENTORY_SCOPE_INVALID")
+    now = datetime.now(timezone.utc)
+    slots = {}
+    for pool in pools:
+        entry, spec = contexts[pool["pool"]]
+        for phase in ("base", "reserve"):
+            for n, slot in enumerate(pool[phase + "Slots"]):
+                ref = slot["focusRef"]
+                required = {ref, *spec["supportGroupRefs"]}
+                resolved = required <= set(frozen)
+                key = (pool["pool"], phase, n)
+                slots[key] = {"pool": pool["pool"], "phase": phase, "slot": n,
+                    "groupRef": ref, "memberId": slot["memberId"],
+                    "sourceMode": slot["sourceMode"], "role": pool["role"],
+                    "objective": entry["objective"], "recipe": entry["recipe"],
+                    "branch": entry["branch"], "cohort": spec["cohort"],
+                    "membershipDigest": _hash({r: memberships[r] for r in required}) if resolved else None,
+                    "supportRefs": spec["supportGroupRefs"], "resolved": resolved,
+                    "eligibleFamilyIds": [], "compatibleMemberIds": {}, "admittedMembers": []}
+    diagnostics = {}
+    admitted = {}
+    equivalences = []
+    exposed = {"solutionFamily": set(), "stimulusFamily": set()}
+    for n, admission in enumerate(inventory):
+        cid = f"unresolved:{n}"
+        try:
+            snapshot = admission["snapshot"]
+            draft = snapshot["draft"]
+            cid = draft["candidateId"]
+            _require(admission["scope"] == scope, "CURRICULUM_INVENTORY_SCOPE_MISMATCH")
+            _require(_trusted(verify_inventory, admission=deepcopy(admission)),
+                     "CURRICULUM_INVENTORY_ADMISSION_UNVERIFIED")
+            synthetic = (draft.get("evidenceScope") == "TEST_ONLY"
+                         or draft.get("curriculumContract", {}).get("evidenceScope") == "TEST_ONLY"
+                         or draft.get("provenance", {}).get("currentAuthoring", {}).get("method") == "test-only")
+            _require(synthetic == (scope == "TEST_ONLY"), "CURRICULUM_INVENTORY_SCOPE_MISMATCH")
+            family = draft["family"]
+            _require(isinstance(family, dict) and all(isinstance(family.get(k), str) and family[k].strip()
+                     for k in ("solutionFamily", "stimulusFamily"))
+                     and ("familyId" not in family or isinstance(family["familyId"], str) and family["familyId"].strip()),
+                     "CURRICULUM_FAMILY_EQUIVALENCE_UNVERIFIED")
+            exposure = admission["exposure"]
+            _require(exposure["state"] in {"UNSEEN", "EXPOSED", "UNKNOWN"}
+                     and all(isinstance(exposure.get(k), list) and
+                             all(isinstance(v, str) and v for v in exposure[k])
+                             for k in ("solutionFamilies", "stimulusFamilies")),
+                     "CURRICULUM_EXPOSURE_UNVERIFIED")
+            exposed["solutionFamily"].update(exposure["solutionFamilies"])
+            exposed["stimulusFamily"].update(exposure["stimulusFamilies"])
+            if exposure["state"] == "EXPOSED":
+                for field in exposed:
+                    exposed[field].add(family[field])
+            # Source payload identity is independent of UUID and provenance.
+            core, answer, *extra = draft["records"]
+            shared = {(r["id"], r["revision"]): r["content"] for r in extra if r["kind"] == "stimulus"}
+            source_payload = [r["content"] if r["binding"] == "embedded"
+                              else shared[r["ref"]["id"], r["ref"]["revision"]] for r in core["sources"]]
+            equivalences.append({"familyId": cid, "solutionFamily": family["solutionFamily"],
+                                 "stimulusFamily": family["stimulusFamily"],
+                                 "reviewedFamilyId": family.get("familyId", cid),
+                                 "sourceContentDigest": _hash(source_payload),
+                                 "sourceContentDigests": [_hash(s) for s in source_payload]})
+            _require(cid not in admitted, "CURRICULUM_INVENTORY_DUPLICATE")
+            _require(admission.get("status") == "verified" and _fresh(admission, now),
+                     "CURRICULUM_INVENTORY_INACTIVE")
+            assessment = admission["assessment"]
+            _require(assessment.get("outcome") == "ELIGIBLE" and not assessment.get("reasons")
+                     and isinstance(assessment.get("consumerSnapshot"), dict),
+                     "CURRICULUM_INVENTORY_NOT_ELIGIBLE")
+            consumer = assessment["consumerSnapshot"]
+            _require((consumer.get("evidenceScope") == "TEST_ONLY") == (scope == "TEST_ONLY"),
+                     "CURRICULUM_INVENTORY_SCOPE_MISMATCH")
+            # The existing handoff verifies source/AnswerSpec shape and digest.
+            handoff = prepare_foundation_text_review(snapshot,
+                verify_snapshot=lambda *, snapshot: snapshot == admission["snapshot"])
+            binding = assessment["binding"]
+            _require(all(binding.get(k) == v for k, v in handoff["binding"].items())
+                     and consumer["binding"] == binding
+                     and consumer["content"] == handoff["candidate"]["content"]
+                     and consumer["dependencies"] == handoff["dependencies"]
+                     and consumer.get("contractVersion") == "content-quality-02/foundation-text/v1"
+                     and consumer.get("qaRunId") == assessment.get("qaRunId") and consumer.get("qaRunId")
+                     and consumer.get("evidenceIds") == assessment.get("evidenceIds")
+                     and consumer.get("evidenceIds") and consumer.get("rightsEvidenceId")
+                     and consumer.get("family") == family and consumer.get("familyEquivalenceVerified") is True,
+                     "CURRICULUM_INVENTORY_DECISION_STALE")
+            _require(all(dep["id"] in index
+                         and index[dep["id"]]["revision"] == dep["revision"]
+                         and _hash(index[dep["id"]]) == dep["recordDigest"]
+                         and index[dep["id"]].get("lifecycleStatus") == "active"
+                         for dep in handoff["dependencies"]), "CURRICULUM_INVENTORY_DEPENDENCY_STALE")
+            _require(draft.get("contractVersion") == "foundation-text/v2",
+                     "CURRICULUM_INVENTORY_CONTRACT_INVALID")
+            _require(isinstance(admission["compatibilities"], list)
+                     and isinstance(admission.get("instructionalUses", []), list),
+                     "CURRICULUM_CAPACITY_INCOMPATIBLE")
+            admitted[cid] = (admission, family, core, answer["answer"], source_payload)
+        except (KeyError, TypeError, AttributeError, IndexError):
+            diagnostics.setdefault(cid, []).append("CURRICULUM_INVENTORY_INVALID")
+        except ValueError as exc:
+            diagnostics.setdefault(cid, []).append(str(exc))
+    # Conflicting duplicate admissions fail closed for that identity, not
+    # last-writer-wins. Keep independently reviewed exposed families in scope.
+    ids = Counter(r["familyId"] for r in equivalences)
+    for cid, count in ids.items():
+        if count > 1:
+            admitted.pop(cid, None)
+            diagnostics.setdefault(cid, []).append("CURRICULUM_INVENTORY_DUPLICATE")
+    equivalents = []
+    for n, row in enumerate(equivalences):
+        if ids[row["familyId"]] > 1:
+            equivalents.append({**row, "familyId": "conflict:" + str(n) + ":" + row["familyId"],
+                                "reviewedFamilyId": "conflict:" + row["familyId"]})
+        else:
+            equivalents.append(row)
+    components = group_exposure_families(equivalents)
+    exposed_components = {components[r["familyId"]] for r in equivalents
+                          if any(r[k] in values for k, values in exposed.items())}
+    from .contracts import value_at, MISSING
+    instruction_refs = {ref for _, spec in contexts.values() for ref in spec["instructionalGroupRefs"]}
+    instruction_media = {ref for ref in instruction_refs if any(
+        groups[ref]["modalityRequirements"][m] == "REQUIRED" for m in ("audio", "image"))}
+    instruction_media.update(ref for _, spec in contexts.values()
+        if spec["modalities"]["learningContent"]["audio"] == "REQUIRED"
+        for ref in spec["instructionalGroupRefs"])
+    instruction_uses = {}
+    for cid, (admission, family, core, answer, sources) in admitted.items():
+        draft = admission["snapshot"]["draft"]
+        consumer = admission["assessment"]["consumerSnapshot"]
+        known = {b["ref"]["id"]: b for b in core["knowledgeBindings"]}
+        deps = {d["id"]: d for d in draft["dependencies"]}
+        for use in admission.get("instructionalUses", []):
+            try:
+                ref, member_id = use["groupRef"], use["memberId"]
+                member = frozen.get(ref, {}).get(member_id)
+                path = use["sourcePath"]
+                value = value_at(consumer["content"], path)
+                _require(ref in instruction_refs and member is not None
+                         and draft["role"] in {"practice", "self_review"}
+                         and use["planSHA256"] == targets.plan_sha256
+                         and use["membershipDigest"] == _hash({ref: memberships[ref]})
+                         and use["use"] in {"contrastive_example", "contextual_example", "explanation",
+                                           "teaching_passage", "teaching_dialogue", "model_response", "remediation"}
+                         and value is not MISSING
+                         and (path == "/answerSpec/explanationVi"
+                              or (path.startswith("/item/sources/") and isinstance(value, dict)
+                                  and value.get("binding") == "embedded")
+                              or (path.startswith("/sharedSources/") and isinstance(value, dict)
+                                  and value.get("kind") == "stimulus"))
+                         and use["sourceDigest"] == _hash(value)
+                         and use["sourceRevision"] == (value["revision"] if isinstance(value, dict)
+                                                      and value.get("kind") == "stimulus" else draft["revision"]),
+                         "CURRICULUM_INSTRUCTION_CAPACITY_INCOMPATIBLE")
+                required = [member, *memberships[ref]["prerequisites"]]
+                _require(all(deps.get(d["id"]) == d and known.get(d["id"], {}).get("role") == "Required"
+                             for d in required), "CURRICULUM_INSTRUCTION_CAPACITY_KNOWLEDGE_MISMATCH")
+                _require(ref not in instruction_media, "CURRICULUM_INSTRUCTION_MEDIA_UNVERIFIED")
+                if groups[ref]["knowledgeType"] in {"semantic", "grammatical", "morphological", "phonological", "orthographic"}:
+                    _require(use["use"] == "contrastive_example", "CURRICULUM_CONTRASTIVE_INSTRUCTION_MISSING")
+                instruction_uses.setdefault((ref, member_id), set()).add((cid, use["sourceDigest"]))
+                # Planned teaching exposure is incompatible with an unseen use
+                # of the same reviewed family component in this allocation.
+                exposed_components.add(components[cid])
+            except (KeyError, TypeError, AttributeError, ValueError) as exc:
+                reason = str(exc) if isinstance(exc, ValueError) else "CURRICULUM_INSTRUCTION_CAPACITY_INCOMPATIBLE"
+                diagnostics.setdefault(cid, []).append(reason)
+    for cid, (admission, family, core, answer, sources) in admitted.items():
+        draft = admission["snapshot"]["draft"]
+        known = {b["ref"]["id"]: b for b in core["knowledgeBindings"]}
+        deps = {d["id"]: d for d in draft["dependencies"]}
+        role = draft["role"]
+        modes = draft.get("sourceModalities")
+        if modes is None:
+            modes = ["text"] * len(sources)
+        if role == "independent" and (admission["exposure"]["state"] != "UNSEEN"
+                or components[cid] in exposed_components
+                or not independent_family_valid(draft["recipe"], answer, family)):
+            diagnostics.setdefault(cid, []).append("CURRICULUM_INDEPENDENT_EXPOSED")
+            continue
+        for use in admission["compatibilities"]:
+            try:
+                target = slots[use["pool"], use["phase"], use["slot"]]
+                ref = target["groupRef"]
+                member = frozen.get(ref, {}).get(use["memberId"])
+                _require(target["resolved"] and member is not None
+                         and target["memberId"] in (None, member["id"])
+                         and target["groupRef"] == use["groupRef"]
+                         and target["membershipDigest"] == use["membershipDigest"]
+                         and use["planSHA256"] == targets.plan_sha256
+                         and role == target["role"]
+                         and core["response"]["interactionKind"] == target["branch"]
+                         and draft["recipe"] == target["recipe"]
+                         and use["sourceMode"] == target["sourceMode"] == "+".join(modes),
+                         "CURRICULUM_CAPACITY_INCOMPATIBLE")
+                required = [member, *memberships[ref]["prerequisites"]]
+                for support in target["supportRefs"]:
+                    required.extend(frozen[support].values())
+                    required.extend(memberships[support]["prerequisites"])
+                _require(all(deps.get(d["id"]) == d and known.get(d["id"], {}).get("role") == "Required"
+                             for d in required), "CURRICULUM_CAPACITY_KNOWLEDGE_MISMATCH")
+                if cid in target["compatibleMemberIds"]:
+                    _require(target["compatibleMemberIds"][cid] == member["id"],
+                             "CURRICULUM_CAPACITY_MEMBER_CONFLICT")
+                target["compatibleMemberIds"][cid] = member["id"]
+                if cid not in target["eligibleFamilyIds"]:
+                    target["eligibleFamilyIds"].append(cid)
+            except (KeyError, TypeError, AttributeError, ValueError) as exc:
+                reason = str(exc) if isinstance(exc, ValueError) else "CURRICULUM_CAPACITY_INCOMPATIBLE"
+                diagnostics.setdefault(cid, []).append(reason)
+    slot_list = list(slots.values())
+    requests = [{"pool": str(n), "role": slot["role"], "priority": 0 if slot["phase"] == "base" else 1,
+                 "opportunities": 1, "opportunitiesPerFamily": 1, "eligibleFamilyIds": slot["eligibleFamilyIds"]}
+                for n, slot in enumerate(slot_list)]
+    allocation = allocate_demand(requests, capacity_groups=components)
+    dimensions = {k: {} for k in ("byLevel", "byCompetency", "byRecipe", "byObjective", "byBranch",
+                                  "byCohort", "byRole", "byGroup", "byMember", "byModality", "byPool")}
+    total = Counter()
+    available, consumed = set(), set()
+    for slot, row in zip(slot_list, allocation, strict=True):
+        phase = slot["phase"]
+        options = {components[x] for x in slot["eligibleFamilyIds"]}
+        reused = set(row["reusedFamilyIds"])
+        slot["availableCompatibleCapacity"] = len(options)
+        slot["admittedReuse"] = len(reused)
+        slot["admittedFamilyIds"] = sorted(reused)
+        for component in sorted(reused):
+            candidate = min(x for x in slot["eligibleFamilyIds"] if components[x] == component)
+            slot["admittedMembers"].append({"candidateId": candidate, "capacityId": component,
+                "memberId": slot["compatibleMemberIds"][candidate]})
+        slot["missingCoverage"] = row["missingFamilies"]
+        slot["unresolvedEvidence"] = not bool(reused)
+        available.update(options)
+        consumed.update(reused)
+        values = Counter(requiredCoverage=1, resolvedMembership=int(slot["resolved"]),
+                         availableCompatibleCoverage=int(bool(options)), admittedReuse=len(reused),
+                         missingCoverage=row["missingFamilies"], unresolvedEvidence=int(not reused))
+        values["required" + phase.title() + "Families"] = 1
+        values["missing" + phase.title() + "Families"] = row["missingFamilies"]
+        total.update(values)
+        keys = [("byLevel", slot["objective"][:2]), ("byCompetency", slot["recipe"][:2]),
+                ("byRecipe", slot["recipe"]), ("byObjective", slot["objective"]),
+                ("byBranch", slot["recipe"] + ":" + slot["branch"]), ("byCohort", slot["cohort"]),
+                ("byRole", slot["role"]), ("byGroup", slot["groupRef"]), ("byPool", slot["pool"])]
+        if slot["memberId"] is not None:
+            keys.append(("byMember", slot["memberId"]))
+        elif slot["admittedMembers"]:
+            # A representative observation belongs to its actual member;
+            # it must never imply assessment of every member of the group.
+            keys.extend(("byMember", r["memberId"]) for r in slot["admittedMembers"])
+        keys.extend(("byModality", m) for m in sorted(set(slot["sourceMode"].split("+"))))
+        for dim, key in keys:
+            acc = dimensions[dim].setdefault(key, {"counts": Counter(), "available": set(), "used": set()})
+            acc["counts"].update(values)
+            acc["available"].update(options)
+            acc["used"].update(reused)
+    total["availableCompatibleCapacity"] = len(available)
+    total["excessCapacity"] = len(available - consumed)
+    instruction_by_group = {}
+    for ref in sorted(instruction_refs):
+        members = frozen.get(ref, {})
+        uses = {m: sorted(instruction_uses.get((ref, m), ())) for m in members}
+        admitted_uses = sum(bool(v) for v in uses.values())
+        instruction_by_group[ref] = {"requiredCoverage": len(members) or 1,
+            "resolvedMembership": len(members), "availableCompatibleCoverage": admitted_uses,
+            "admittedReuse": admitted_uses, "missingCoverage": (len(members) or 1) - admitted_uses,
+            "unresolvedEvidence": (len(members) or 1) - admitted_uses,
+            "missingMemberIds": sorted(m for m in members if not uses[m]),
+            "compatibleSourceUses": uses}
+    def instruction_counts(refs):
+        counts = Counter(requiredCoverage=0, resolvedMembership=0, availableCompatibleCoverage=0,
+                         admittedReuse=0, missingCoverage=0, unresolvedEvidence=0)
+        for ref in refs:
+            counts.update({k: v for k, v in instruction_by_group[ref].items() if type(v) is int})
+        return dict(counts)
+    instruction_dims = {k: {} for k in ("byLevel", "byCompetency", "byRecipe", "byObjective",
+                                       "byBranch", "byCohort")}
+    for entry, spec in contexts.values():
+        refs = set(spec["instructionalGroupRefs"])
+        for dim, key in (("byLevel", entry["objective"][:2]), ("byCompetency", entry["recipe"][:2]),
+                         ("byRecipe", entry["recipe"]), ("byObjective", entry["objective"]),
+                         ("byBranch", entry["recipe"] + ":" + entry["branch"]), ("byCohort", spec["cohort"])):
+            instruction_dims[dim].setdefault(key, set()).update(refs)
+    instruction_report = {"all": instruction_counts(instruction_refs),
+                          "byGroup": instruction_by_group,
+                          **{dim: {k: instruction_counts(refs) for k,refs in rows.items()}
+                             for dim,rows in instruction_dims.items()}}
+    return {"scope": scope, "all": dict(total), "instructionalCoverage": instruction_report,
+            "qualifiedFamilyCount": len(admitted),
+            "qualifiedCapacityComponents": len({components[cid] for cid in admitted}),
+            "unresolvedInventoryEvidence": len(diagnostics),
+            **{dim: {key: {**dict(v["counts"]), "availableCompatibleCapacity": len(v["available"]),
+                           "excessCapacity": len(v["available"] - consumed)} for key, v in rows.items()}
+               for dim, rows in dimensions.items()},
+            "slots": slot_list, "diagnostics": {k: sorted(set(v)) for k,v in diagnostics.items()},
+            "productionAuthorized": False, "publicationEligible": False}
+
+
+def reconcile_curriculum_targets(targets, *, memberships=None, ledger=None,
+                                 inventory=(), inventory_scope="GENUINE", verify_inventory=None):
+    """Recompute the R02 recommended group floor through REQ-09.
+
+    Alternatives are separately specified, never added to current demand.
+    Without membership the report is the unresolved group floor. Exact frozen
+    memberships expand demand, and independently authenticated inventory can
+    satisfy compatible slots. Simulated admissions never change genuine stock.
+    Neither reconciliation nor preparation grants production authorization.
+    """
+    from .foundation_authority import CurriculumTargets
+
+    _require(isinstance(targets, CurriculumTargets), "CURRICULUM_AUTHORITY_REQUIRED")
+    closure = targets.closure
+    pairs = closure["recipeObjectiveDispositions"]
+    branches = closure["positiveBranchObjectiveDispositions"]
+    groups = {g["targetRef"]: g for row in pairs for g in row["targetGroups"]}
+    all_counts = Counter()
+    dims = {name: {} for name in ("byLevel", "byCompetency", "byRecipe", "byObjective",
+                                  "byBranch", "byCohort", "byRole")}
+    instruction = set()
+    pools = []
+    dispositions = Counter()
+    for entry in branches:
+        objective, recipe, branch = (entry[k] for k in ("objective", "recipe", "branch"))
+        spec = entry["targetSpecification"]
+        dispositions[entry["disposition"]] += 1
+        selected = spec["recommended"]
+        mode = spec["mode"]
+        primary = set(spec["primaryGroupRefs"])
+        roles = ({"practice": (max(6, len(primary)), 2),
+                  "independent": (max(4, len(primary)), 1)} if mode == "closed" else
+                 {"self_review": (max(6, len(primary)), 2)} if mode == "self_review" else {})
+        _require(len(spec["rolePools"]) == len(roles)
+                 and {p["role"] for p in spec["rolePools"]} == set(roles),
+                 "CURRICULUM_ROLE_POOL_MISMATCH")
+        if selected:
+            instruction.update(spec["instructionalGroupRefs"])
+        branch_counts = Counter()
+        for pool in spec["rolePools"]:
+            role = pool["role"]
+            base, cap = roles[role]
+            total = ceil(base / .9)
+            expected = (base * cap, cap, base, total - base, total)
+            _require(tuple(pool[k] for k in ("opportunities", "opportunitiesPerFamily",
+                     "targetFamilies", "reserveFamilies", "targetWithReserve")) == expected
+                     and not pool["eligibleFamilyIds"] and not pool["reusedFamilyIds"]
+                     and pool["missingFamilies"] == base and pool["missingWithReserve"] == total
+                     and len(pool["baseSlots"]) == base and len(pool["reserveSlots"]) == total - base
+                     and {s["focusRef"] for s in pool["baseSlots"]} == primary,
+                     "CURRICULUM_ROLE_QUANTITY_MISMATCH")
+            counts = Counter(opportunities=base*cap, baseFamilies=base, reserveFamilies=total-base,
+                             familySlots=total)
+            counts[role + "BaseFamilies"] = base
+            counts[role + "FamilySlots"] = total
+            for slot in pool["baseSlots"] + pool["reserveSlots"]:
+                source = slot["sourceMode"]
+                modes = source.split("+")
+                _require(slot["focusRef"] in primary and source in spec["sourceModes"]
+                         and ("image" in modes) == (slot["focusRef"] in spec["requiredVisualFocusRefs"]),
+                         "CURRICULUM_SLOT_SOURCE_MISMATCH")
+                counts["exerciseSourceBindings"] += len(modes)
+                counts["textSourceBindings"] += sum(m in {"text", "structured_text"} for m in modes)
+                counts["audioSourceBindings"] += modes.count("audio")
+                counts["imageSourceBindings"] += modes.count("image")
+                if "audio" in modes:
+                    audio = spec["audioSpecification"]
+                    _require(audio["provider"] == "edge-tts", "CURRICULUM_AUDIO_PROVIDER_MISMATCH")
+                    counts["minimumAudioUtteranceBindings"] += (
+                        modes.count("audio") * audio["minimumTurnsPerAudioSourceBinding"])
+                else:
+                    counts["minimumAudioUtteranceBindings"] += 0
+                if "image" in modes:
+                    origin = "ai_pre_generated" if recipe == "K3-30" else "deterministic_static_png_svg"
+                    counts[origin + "ImageBindings"] += modes.count("image")
+                counts["postAttemptFeedbackUseBindings"] += 1
+                if role == "self_review":
+                    counts["selfReviewModelOrChecklistUseBindings"] += 1
+                if branch == "speech_response":
+                    counts["learnerSpeechResponseSlots"] += 1
+            branch_counts.update(counts)
+            if selected:
+                pools.append(pool)
+                dims["byRole"].setdefault(role, Counter()).update(counts)
+        _require(dict(branch_counts) == spec["quantity"], "CURRICULUM_BRANCH_QUANTITY_MISMATCH")
+        if selected:
+            all_counts.update(branch_counts)
+            for dim, key in (("byLevel", objective[:2]), ("byCompetency", recipe[:2]),
+                             ("byRecipe", recipe), ("byObjective", objective),
+                             ("byBranch", recipe + ":" + branch), ("byCohort", spec["cohort"])):
+                dims[dim].setdefault(key, Counter()).update(branch_counts)
+    allocation = allocate_demand(pools, capacity_groups={})
+    for pool, row in zip(pools, allocation, strict=True):
+        _require({k: pool[k] for k in row} == row, "CURRICULUM_ALLOCATOR_MISMATCH")
+    quantities = {"all": dict(all_counts), **{dim: {k: dict(v) for k, v in rows.items()}
+                  for dim, rows in dims.items()}}
+    projected = closure["quantities"]["recommendedFullCurriculum"]
+    _require(all(projected[k] == v for k, v in quantities.items())
+             and projected["knowledgeGroups"] == len(groups)
+             and projected["instructionalGroupUseBindingsAtFloor"] == len(instruction),
+             "CURRICULUM_QUANTITY_PROJECTION_MISMATCH")
+    report = {"authority": {"productRevision": targets.product_revision,
+                           "factoryRevision": targets.factory_revision,
+                           "planSHA256": targets.plan_sha256},
+            "catalog": {"recipes": len(targets.authority.recipes),
+                        "branches": sum(len(r.branches) for r in targets.authority.recipes.values()),
+                        "pairs": len(pairs), "positiveBranches": len(branches), "groups": len(groups),
+                        "recommendedBranches": dispositions["RECOMMENDED_CONDITIONAL_TARGET"],
+                        "alternatives": dispositions["CONDITIONAL_ALTERNATIVE_TARGET"],
+                        "assisted": dispositions["COMPATIBLE_ASSISTED_ALTERNATIVE_CONDITIONAL"]},
+            "quantities": quantities, "allocation": allocation,
+            "instructionalGroupUseBindingsAtFloor": len(instruction),
+            "unresolvedMembershipGroupRefs": sorted(instruction),
+            "membershipStatus": "UNRESOLVED", "productionAuthorized": False,
+            "publicationEligible": False}
+
+
+    _require(not inventory or memberships is not None, "CURRICULUM_MEMBERSHIP_INPUT_INVALID")
+    if memberships is not None:
+        _require(isinstance(memberships, dict) and set(memberships) <= set(groups)
+                 and isinstance(ledger, dict) and state_valid(ledger),
+                 "CURRICULUM_MEMBERSHIP_INPUT_INVALID")
+        index = {r["_id"]: {**r, "revision": r.get("revision", 1)} for r in ledger["records"]}
+        frozen = {ref: _frozen_curriculum_members(groups[ref], memberships, index)
+                  for ref in memberships if memberships[ref].get("status") == "FROZEN"}
+        expanded = [_expanded_curriculum_pool(p, entry["targetSpecification"], groups, memberships, index)
+                    for entry in branches if entry["targetSpecification"]["recommended"]
+                    for p in entry["targetSpecification"]["rolePools"]]
+        pool_context = {p["pool"]: (entry, entry["targetSpecification"])
+                        for entry in branches if entry["targetSpecification"]["recommended"]
+                        for p in entry["targetSpecification"]["rolePools"]}
+        expanded_counts = Counter()
+        expanded_dims = {dim: {} for dim in dims}
+        for p in expanded:
+            entry, spec = pool_context[p["pool"]]
+            role = p["role"]
+            base, reserve, total = p["targetFamilies"], p["reserveFamilies"], p["targetWithReserve"]
+            counts = Counter(opportunities=p["opportunities"], baseFamilies=base,
+                             reserveFamilies=reserve, familySlots=total)
+            counts[role + "BaseFamilies"] = base
+            counts[role + "FamilySlots"] = total
+            for slot in p["baseSlots"] + p["reserveSlots"]:
+                modes = slot["sourceMode"].split("+")
+                counts["exerciseSourceBindings"] += len(modes)
+                counts["textSourceBindings"] += sum(m in {"text", "structured_text"} for m in modes)
+                counts["audioSourceBindings"] += modes.count("audio")
+                counts["imageSourceBindings"] += modes.count("image")
+                counts["minimumAudioUtteranceBindings"] += (modes.count("audio") *
+                    spec["audioSpecification"]["minimumTurnsPerAudioSourceBinding"] if "audio" in modes else 0)
+                if "image" in modes:
+                    origin = "ai_pre_generated" if entry["recipe"] == "K3-30" else "deterministic_static_png_svg"
+                    counts[origin + "ImageBindings"] += modes.count("image")
+                counts["postAttemptFeedbackUseBindings"] += 1
+                if role == "self_review":
+                    counts["selfReviewModelOrChecklistUseBindings"] += 1
+                if entry["branch"] == "speech_response":
+                    counts["learnerSpeechResponseSlots"] += 1
+            expanded_counts.update(counts)
+            for dim, key in (("byLevel", entry["objective"][:2]), ("byCompetency", entry["recipe"][:2]),
+                             ("byRecipe", entry["recipe"]), ("byObjective", entry["objective"]),
+                             ("byBranch", entry["recipe"] + ":" + entry["branch"]),
+                             ("byCohort", spec["cohort"]), ("byRole", role)):
+                expanded_dims[dim].setdefault(key, Counter()).update(counts)
+        report["expandedQuantities"] = {"all": dict(expanded_counts),
+            **{dim: {k: dict(v) for k,v in rows.items()} for dim, rows in expanded_dims.items()}}
+        report["expandedAllocation"] = allocate_demand(expanded, capacity_groups={})
+        report["capacity"] = _reconcile_curriculum_capacity(targets, expanded, pool_context, groups,
+            memberships, frozen, index, inventory, inventory_scope, verify_inventory)
+        # Keep actual eligible inventory distinct from simulated admissions.
+        # An independently admitted subset is not a complete inventory census.
+        report["actualEligibleInventory"] = None
+        report["admittedGenuineFamilyCount"] = (report["capacity"]["qualifiedFamilyCount"]
+                                                 if inventory_scope == "GENUINE" else 0)
+        report["genuineAdmittedReuse"] = (report["capacity"]["all"]["admittedReuse"]
+                                           if inventory_scope == "GENUINE" else 0)
+        if inventory_scope == "GENUINE":
+            slots_by_pool = {}
+            for slot in report["capacity"]["slots"]:
+                slots_by_pool.setdefault(slot["pool"], []).append(slot)
+            report["expandedAllocation"] = [
+                {"pool": p["pool"], "targetFamilies": p["targetFamilies"],
+                 "reusedFamilyIds": sorted(c for s in slots_by_pool[p["pool"]] if s["phase"] == "base"
+                                           for c in s["admittedFamilyIds"]),
+                 "missingFamilies": sum(s["missingCoverage"] for s in slots_by_pool[p["pool"]]
+                                        if s["phase"] == "base")}
+                for p in expanded]
+        # Pool demand remains independently reproducible; admitted capacity is
+        # reported in the allocation/coverage sections, never silently mixed
+        # into the immutable group-floor projection.
+        report["expandedPools"] = expanded
+        report["unresolvedMembershipGroupRefs"] = sorted(instruction - set(frozen))
+        report["membershipStatus"] = "UNRESOLVED" if report["unresolvedMembershipGroupRefs"] else "FROZEN_TEST_ONLY"
+        report["requiredInstructionMemberBindingsAtPartialFloor"] = sum(
+            len(frozen.get(ref, ())) or 1 for ref in instruction)
+        member_coverage = {ref: {"requiredMemberIds": sorted(frozen.get(ref, {})),
+                                 "availableEligibleMemberIds": [], "simulatedAvailableMemberIds": [],
+                                 "admittedBaseMemberIdsByRole": {}, "admittedReserveMemberIdsByRole": {},
+                                 "admittedBaseSupportMemberIdsByRole": {}, "admittedReserveSupportMemberIdsByRole": {},
+                                 "membershipStatus": "FROZEN_TEST_ONLY" if ref in frozen else "UNRESOLVED",
+                                 "missingMemberIds": sorted(frozen.get(ref, {}))}
+                           for ref in sorted(instruction)}
+        for slot in report["capacity"]["slots"]:
+            coverage = member_coverage[slot["groupRef"]]
+            field = ("simulatedAvailableMemberIds" if inventory_scope == "TEST_ONLY"
+                     else "availableEligibleMemberIds")
+            coverage[field] = sorted(set(coverage[field]) | set(slot["compatibleMemberIds"].values()))
+            field = "admitted" + slot["phase"].title() + "MemberIdsByRole"
+            members = coverage[field].setdefault(slot["role"], [])
+            coverage[field][slot["role"]] = sorted(set(members) |
+                {r["memberId"] for r in slot["admittedMembers"]})
+            for support in slot["supportRefs"]:
+                supporting = member_coverage[support]
+                available_field = ("simulatedAvailableMemberIds" if inventory_scope == "TEST_ONLY"
+                                   else "availableEligibleMemberIds")
+                if slot["availableCompatibleCapacity"]:
+                    supporting[available_field] = sorted(set(supporting[available_field]) | set(frozen[support]))
+                if slot["admittedMembers"]:
+                    role_members = supporting["admitted" + slot["phase"].title() + "SupportMemberIdsByRole"]
+                    role_members[slot["role"]] = sorted(set(role_members.get(slot["role"], [])) | set(frozen[support]))
+        for coverage in member_coverage.values():
+            # This is practice/self-review coverage, not a mastery claim.
+            taught = {m for field in ("admittedBaseMemberIdsByRole", "admittedBaseSupportMemberIdsByRole")
+                      for role, ids in coverage[field].items()
+                      if role in {"practice", "self_review"} for m in ids}
+            coverage["missingMemberIds"] = sorted(set(coverage["requiredMemberIds"]) - taught)
+            coverage["scope"] = inventory_scope
+        for ref, coverage in member_coverage.items():
+            coverage["instructionalMissingMemberIds"] = report["capacity"]["instructionalCoverage"]["byGroup"][ref]["missingMemberIds"]
+        report["memberCoverage"] = member_coverage
+    return report

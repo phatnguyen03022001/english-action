@@ -7,6 +7,8 @@ verify source origin and revision and review applicability before constructing t
 from __future__ import annotations
 
 from dataclasses import dataclass
+from hashlib import sha1, sha256
+import json
 from types import MappingProxyType
 from typing import Mapping
 import re
@@ -155,3 +157,178 @@ def check_foundation(record: dict, state) -> None:
             state.add("PRODUCT_OBJECTIVE_OPERATION_MISMATCH", record, path)
         elif operation not in target.supported:
             state.add("PRODUCT_OBJECTIVE_OPERATION_UNVERIFIED", record, path, blocked=True)
+
+
+
+@dataclass(frozen=True)
+class CurriculumTargets:
+    """Immutable independently bound planning input, not production authorization."""
+    product_revision: str
+    factory_revision: str
+    plan_sha256: str
+    authority: FoundationAuthority
+    _plan_bytes: bytes
+
+    @property
+    def closure(self) -> dict:
+        # Do not expose mutable target state that could drift after binding.
+        return json.loads(self._plan_bytes)["targetSelection"]["curriculumClosure"]
+
+
+_CURRICULUM_DOCUMENTS = frozenset({
+    "knowledge/product/content-bank-coverage.md",
+    "knowledge/product/target-language-policy.md",
+})
+_FOCUS_SCOPES = {"PRIMARY": "", "SUPPORT": " [support]", "OPTIONAL_VISUAL": " [visual]",
+                 "SPOKEN_ONLY": " [speech]", "EXTENDED_ONLY": " [extended]"}
+
+
+def _curriculum_require(condition, reason):
+    if not condition:
+        raise ValueError(reason)
+
+
+def _unique_json_object(pairs):
+    value = dict(pairs)
+    _curriculum_require(len(value) == len(pairs), "CURRICULUM_DUPLICATE_JSON_KEY")
+    return value
+
+
+def bind_curriculum_targets(plan_bytes: bytes, *, authority: FoundationAuthority,
+                            product_revision: str, factory_revision: str,
+                            expected_plan_sha256: str, product_documents: Mapping[str, bytes]) -> CurriculumTargets:
+    """Bind an R02 projection to independently authenticated source bytes.
+
+    The caller must independently authenticate both repositories, commits and
+    the expected Factory artifact digest. Never derive those trust inputs from
+    the submitted plan. The Product table and full documents are verified
+    here, not merely a projection's self-reported row digest.
+    """
+    require = _curriculum_require
+    require(isinstance(plan_bytes, bytes) and
+            sha256(plan_bytes).hexdigest() == expected_plan_sha256,
+            "CURRICULUM_PLAN_DIGEST_MISMATCH")
+    require(all(isinstance(v, str) and re.fullmatch(r"[0-9a-f]{40}", v)
+                for v in (product_revision, factory_revision)), "CURRICULUM_REVISION_INVALID")
+    require(index_foundation_authorities((authority,)).get(authority.source_commit) == authority,
+            "CURRICULUM_OBJECTIVE_AUTHORITY_UNVERIFIED")
+    try:
+        plan = json.loads(plan_bytes, object_pairs_hook=_unique_json_object)
+        closure = plan["targetSelection"]["curriculumClosure"]
+        require(closure.get("task") == "FOUNDATION-44-TASK-05-R02",
+                "CURRICULUM_REVISION_UNSUPPORTED")
+        source = closure["sourceAuthority"]
+        require(source["productCommit"] == product_revision
+                and source["objectiveAuthorityCommit"] == authority.source_commit,
+                "CURRICULUM_PRODUCT_REVISION_MISMATCH")
+        require(set(product_documents) == _CURRICULUM_DOCUMENTS
+                and set(source["documentBindings"]) == _CURRICULUM_DOCUMENTS,
+                "CURRICULUM_PRODUCT_DOCUMENT_MISMATCH")
+        for path in sorted(_CURRICULUM_DOCUMENTS):
+            raw = product_documents[path]
+            require(isinstance(raw, bytes), "CURRICULUM_PRODUCT_DOCUMENT_MISMATCH")
+            blob = sha1(b"blob " + str(len(raw)).encode("ascii") + b"\0" + raw).hexdigest()
+            require(source["documentBindings"][path] == {
+                "blob": blob, "sha256": sha256(raw).hexdigest()},
+                "CURRICULUM_PRODUCT_DOCUMENT_MISMATCH")
+
+        positive = {(o, r, b) for o, spec in authority.objectives.items()
+                    for r, b in spec.supported - spec.incompatible}
+        pairs = {(o, r) for o, r, _ in positive}
+        catalog = {(r, b) for r, spec in authority.recipes.items() for b in spec.branches}
+        pair_rows = {(x["objective"], x["recipe"]): x for x in closure["recipeObjectiveDispositions"]}
+        branches = {(x["objective"], x["recipe"], x["branch"]): x
+                    for x in closure["positiveBranchObjectiveDispositions"]}
+        blocked = {(x["recipe"], x["branch"]) for x in closure["blockedCatalogBranches"]}
+        require(set(pair_rows) == pairs and len(pair_rows) == len(closure["recipeObjectiveDispositions"])
+                and set(branches) == positive and len(branches) == len(closure["positiveBranchObjectiveDispositions"])
+                and blocked == catalog - {(r, b) for _, r, b in positive}
+                and len(blocked) == len(closure["blockedCatalogBranches"])
+                and set(closure["recipeCriteria"]) == set(authority.recipes),
+                "CURRICULUM_CATALOG_MISMATCH")
+
+        path = "knowledge/product/content-bank-coverage.md"
+        product = product_documents[path].decode("utf-8")
+        table = product.split("### 2G.1 Coverage focuses and applicable branches", 1)[1].split("### 2G.2", 1)[0]
+        canonical_rows = {}
+        for line in table.splitlines():
+            if not re.match(r"^\| [ABC][12]/", line):
+                continue
+            cells = [x.strip() for x in line.strip("|").split("|")]
+            require(len(cells) == 4 and tuple(cells[:2]) not in canonical_rows,
+                    "CURRICULUM_PRODUCT_ROW_MISMATCH")
+            canonical_rows[tuple(cells[:2])] = line
+        require(set(canonical_rows) == pairs, "CURRICULUM_PRODUCT_ROW_MISMATCH")
+        seen_groups = set()
+        for (objective, recipe), row in pair_rows.items():
+            supported = {b for o, r, b in positive if (o, r) == (objective, recipe)}
+            recommended = row["recommendedBranches"]
+            require(set(row["supportedBranches"]) == supported
+                    and bool(recommended) and len(set(recommended)) == len(recommended)
+                    and set(recommended) <= supported
+                    and row["disposition"] == "RECOMMENDED_CONDITIONAL_TARGET",
+                    "CURRICULUM_BRANCH_DISPOSITION_MISMATCH")
+            groups = {g["targetRef"]: g for g in row["targetGroups"]}
+            require(bool(groups) and len(groups) == len(row["targetGroups"]) == row["targetGroupCount"]
+                    and not seen_groups.intersection(groups), "CURRICULUM_GROUP_IDENTITY_MISMATCH")
+            seen_groups.update(groups)
+            focuses = []
+            for n, (ref, group) in enumerate(groups.items(), 1):
+                require(ref == f"{objective}:{recipe}:g{n:02d}"
+                        and group["knowledgeType"] in closure["knowledgeTypeCriteria"]
+                        and group["scope"] in _FOCUS_SCOPES
+                        and group["membershipCriteriaRef"] == group["knowledgeType"]
+                        and isinstance(group["focus"], str) and group["focus"].strip(),
+                        "CURRICULUM_GROUP_IDENTITY_MISMATCH")
+                focuses.append(group["knowledgeType"] + _FOCUS_SCOPES[group["scope"]] + ": " + group["focus"])
+            paths = []
+            for branch in recommended:
+                spec = branches[objective, recipe, branch]["targetSpecification"]
+                paths.append("/".join((branch, spec["mode"], spec["defaultSourceMode"])))
+            line = "| " + " | ".join((objective, recipe, ", ".join(paths), "; ".join(focuses))) + " |"
+            binding = row["targetAuthority"]
+            require(line == canonical_rows[objective, recipe]
+                    and binding["rowSha256"] == sha256(line.encode("utf-8")).hexdigest()
+                    and binding["sourceCommit"] == product_revision and binding["sourcePath"] == path
+                    and binding["objective"] == objective and binding["recipe"] == recipe,
+                    "CURRICULUM_PRODUCT_ROW_MISMATCH")
+            for branch in supported:
+                entry = branches[objective, recipe, branch]
+                spec = entry["targetSpecification"]
+                selected = branch in recommended
+                mode = spec["mode"]
+                expected = ("RECOMMENDED_CONDITIONAL_TARGET" if selected else
+                            "COMPATIBLE_ASSISTED_ALTERNATIVE_CONDITIONAL" if mode == "assisted" else
+                            "CONDITIONAL_ALTERNATIVE_TARGET")
+                require(spec["recommended"] is selected and entry["disposition"] == expected
+                        and spec["authorityRowRef"] == f"{objective}:{recipe}"
+                        and mode in {"closed", "self_review", "assisted"}
+                        and (mode != "assisted" or (not selected and (recipe, branch) == ("N1-01", "fill_blank")))
+                        and (mode != "closed" or branch not in {"speech_response", "extended_text"}),
+                        "CURRICULUM_BRANCH_DISPOSITION_MISMATCH")
+                applicable = {ref for ref, g in groups.items()
+                              if g["scope"] != "OPTIONAL_VISUAL"
+                              and (g["scope"] != "SPOKEN_ONLY" or branch == "speech_response")
+                              and (g["scope"] != "EXTENDED_ONLY" or branch == "extended_text")}
+                support = {ref for ref in applicable if groups[ref]["scope"] == "SUPPORT"}
+                primary = applicable - support if mode != "assisted" else set()
+                representative = {ref for ref in primary if groups[ref]["knowledgeType"] in
+                                  {"lexical", "semantic", "collocation"}} if mode == "closed" else set()
+                require(set(spec["instructionalGroupRefs"]) == applicable
+                        and set(spec["supportGroupRefs"]) == support
+                        and set(spec["primaryGroupRefs"]) == primary
+                        and set(spec["unselectedConditionalGroupRefs"]) == set(groups) - applicable
+                        and set(spec["representativeIndependentGroupRefs"]) == representative
+                        and set(spec["requiredIndependentDistinctionRefs"]) ==
+                            (primary - representative if mode == "closed" else set())
+                        and set(spec["selfReviewGroupRefs"]) == (primary if mode == "self_review" else set())
+                        and set(spec["assistedReuseGroupRefs"]) == (applicable if mode == "assisted" else set()),
+                        "CURRICULUM_GROUP_SCOPE_MISMATCH")
+                require(spec["defaultSourceMode"] in spec["sourceModes"]
+                        and all(set(v.split("+")) <= authority.recipes[recipe].source_modes
+                                for v in spec["sourceModes"]),
+                        "CURRICULUM_SOURCE_MODE_MISMATCH")
+    except (KeyError, TypeError, AttributeError, IndexError) as exc:
+        raise ValueError("CURRICULUM_PROJECTION_INVALID") from exc
+    return CurriculumTargets(product_revision, factory_revision, expected_plan_sha256,
+                             authority, plan_bytes)

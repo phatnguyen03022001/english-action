@@ -742,6 +742,32 @@ class RecoveryTests(unittest.TestCase):
         invalid.pop("production_target_pin")
         with self.assertRaises(ci.Blocked):
             ci.revision_targets(invalid, history)
+        enforcement = "7890123456"*4
+        r02_product = "9"*40
+        history.append(enforcement)
+        self.target.update(curriculum_enforcement_from=enforcement, curriculum_enforcement_pin="7"*40,
+                           curriculum_enforcement_product_revision=r02_product)
+        enforced = ci.revision_targets(self.target, history)
+        for k in history[:-1]:
+            self.assertEqual(enforced[k]["pin"], after[k]["pin"])
+            self.assertEqual(enforced[k].get("e02_product_revisions"), after[k].get("e02_product_revisions"))
+            self.assertFalse(enforced[k].get("curriculum_enforcement_active", False))
+        self.assertEqual(enforced[enforcement]["pin"], "7"*40)
+        self.assertTrue(enforced[enforcement]["curriculum_enforcement_active"])
+        self.assertEqual(enforced[enforcement]["e02_product_revisions"],
+                         [*after[targets]["e02_product_revisions"], r02_product])
+        declared = ci.historical_declared_pins(
+            {**self.target, "historical_pins": [[history[0], self.target["pin"]]]},
+            history, {v["pin"] for v in enforced.values()})
+        self.assertEqual(declared, {k:v["pin"] for k,v in enforced.items()})
+        for change in ({"curriculum_enforcement_from": targets}, {"curriculum_enforcement_pin": "6"*40},
+                       {"curriculum_enforcement_product_revision": "e"*40}):
+            with self.assertRaises(ci.Blocked):
+                ci.revision_targets({**self.target, **change}, history)
+        invalid = dict(self.target)
+        invalid.pop("curriculum_enforcement_product_revision")
+        with self.assertRaises(ci.Blocked):
+            ci.revision_targets(invalid, history)
 
     def test_contract_gap_unverified_new_product_revision_blocks_execution(self):
         self.contract_gap_target()

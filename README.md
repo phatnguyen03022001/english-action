@@ -216,3 +216,17 @@ integration is an unfinished migration, not permission to remove working checks.
 Official references: [GitHub scheduled/manual triggers](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows),
 [fine-grained tokens](https://docs.github.com/en/authentication/keeping-your-account-and-data-secure/managing-your-personal-access-tokens),
 [commit status API](https://docs.github.com/en/rest/commits/statuses).
+
+## Foundation curriculum enforcement
+
+The Foundation producer accepts independently resolved curriculum authority via
+`bind_curriculum_targets`, exact canonical membership and explicit slot bindings.
+`reconcile_curriculum_targets` reports the immutable group floor, expanded member
+coverage and separately authenticated compatible family capacity through the
+existing allocator. `produce_text_cohort` requires the current contract or an
+explicit trusted historical replay; synthetic fixtures are marked `TEST_ONLY`.
+Claim-specific editorial review, source/solution exposure evidence, prepared
+media specifications and actual asset verification remain distinct gates.
+No curriculum preparation, reconciliation or synthetic qualification authorizes
+production or publication. Private callers own immutable source resolution and
+all inventory/admission evidence.
