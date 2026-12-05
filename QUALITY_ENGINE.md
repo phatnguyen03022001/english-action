@@ -102,13 +102,15 @@ objective, actual recipe/branch, scope, source modality and deterministic
 validation; candidate-declared scope is not authority. All six InteractionKinds
 use the same evidence and decision mechanism, with exact closed solution sets,
 matching relations/ordering alternatives, open checklist review and structured
-source interpretation. Unsupported contextual blank/adjacency policies remain
-HOLD. A speech response can only enter the text-source preparation path here.
+source interpretation. Joint contextual blank alternatives may use explicit reviewed acceptedResponseSets;
+missing joint keys and unverified adjacency/partial-credit policies remain HOLD. A speech response can only enter the text-source preparation path here.
 A verified preparation is identified separately under `textPreparation`; the
 outer activity stays HOLD and has no activity consumer snapshot. The final
 media-dependent activity requires its own revision-matched media evidence.
-This extends authoring quality contracts, not producers, learner delivery,
-runtime grading or release authorization. Revoked/disputed/expired evidence
+The catalog-driven text producer materializes supported branches and exact
+shared/deferred source specifications; source preparation never substitutes for
+verified media. This grants no learner delivery, runtime grading or release
+authorization. Revoked/disputed/expired evidence
 cannot establish a new qualification.
 
 The synthetic public positive test uses explicit **synthetic-only verifier stubs**

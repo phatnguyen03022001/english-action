@@ -184,3 +184,20 @@ class SharedFoundationEligibilityTests(unittest.TestCase):
         ev = evidence(snap, solutions=["yes"])
         ev["qa_run"]["evaluation"]["solutionFindings"] = [None]
         self.assertIn("INDEPENDENT_QA_UNVERIFIED_OR_DISPUTED", self.assess(snap, ev)["reasons"])
+
+    def test_contextual_response_sets_require_exact_independent_joint_review(self):
+        a = {"kind": "fill_blank", "mode": "typed", "normalization": "exact", "ambiguity": "none",
+             "blanks": {"subject": {"acceptedValues": ["she"],
+                        "contextAlternatives": [{"condition": "plural", "acceptedValues": ["they"]}]},
+                        "verb": {"acceptedValues": ["is"],
+                        "contextAlternatives": [{"condition": "plural", "acceptedValues": ["are"]}]}},
+             "acceptedResponseSets": [{"subject": "she", "verb": "is"}, {"subject": "they", "verb": "are"}]}
+        snap = snapshot(a)
+        ev = evidence(snap, solutions=deepcopy(a["acceptedResponseSets"]))
+        self.assertEqual(self.assess(snap, ev)["outcome"], "HOLD")
+        checks = ev["qa_run"]["evaluation"]["checks"]
+        checks["contextualAlternativesReview"] = finding(
+            {"blanks": a["blanks"], "acceptedResponseSets": a["acceptedResponseSets"]})
+        self.assertEqual(self.assess(snap, ev)["outcome"], "ELIGIBLE")
+        ev["qa_run"]["evaluation"]["solutions"].append({"subject": "she", "verb": "are"})
+        self.assertEqual(self.assess(snap, ev)["outcome"], "HOLD")

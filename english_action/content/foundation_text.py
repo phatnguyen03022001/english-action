@@ -5,21 +5,28 @@ Every draft remains HOLD until actual editorial and rights evidence is admitted.
 """
 from collections import Counter, deque
 from copy import deepcopy
+from difflib import SequenceMatcher
 from math import ceil
 
 from .contracts import validate_dataset
 from .ledger import state_valid
 from .spawn import _hash
 from .whole_app import validate_whole_app
+from .whole_app_semantics import reviewed_blank_sets
 
+# Frozen legacy materialization surface; expanded drafts use reviewed authority.
 TEXT_BRANCHES = frozenset({
     ("N1-01", "short_text"), ("N1-01", "fill_blank"),
     ("N2-06", "fill_blank"), ("N2-06", "choice"),
     ("N2-10", "matching_ordering"), ("K2-21", "choice"),
     ("K4-32", "short_text"), ("T2-43", "choice"),
 })
-_VARIANTS = {"choice": {"single", "multiple"}, "fill_blank": {"typed"},
-             "short_text": {"typed"}, "matching_ordering": {"ordering"}}
+_LEGACY_VARIANTS = {"choice": {"single", "multiple"}, "fill_blank": {"typed"},
+                    "short_text": {"typed"}, "matching_ordering": {"ordering"}}
+_VARIANTS = {"choice": {"single", "multiple", "position_set"},
+             "fill_blank": {"typed", "dropdown", "drag_drop"},
+             "short_text": {"typed"}, "matching_ordering": {"ordering", "matching"},
+             "extended_text": {"open"}, "speech_response": {"recorded"}}
 
 
 def _require(condition, message):
@@ -32,6 +39,20 @@ def _strings(values):
         isinstance(v, str) and v.strip() for v in values)
 
 
+def _dictation_words(text):
+    text = text.strip()
+    # Only sentence-initial case and sentence-terminal punctuation are exempt.
+    return (text[:1].lower() + text[1:]).rstrip(".!?").rstrip()
+
+
+def _dictation_diff(reference, actual):
+    """One descriptive alignment, never fractional or exam credit."""
+    left, right = reference.split(), actual.split()
+    return [{"operation": tag, "expected": left[a:b], "actual": right[c:d]}
+            for tag, a, b, c, d in SequenceMatcher(None, left, right, autojunk=False).get_opcodes()
+            if tag != "equal"]
+
+
 def compare_text_response(answer, response):
     """Compare to the authored key only; no claim of correctness or eligibility."""
     unavailable = {"status": "unavailable"}
@@ -40,7 +61,7 @@ def compare_text_response(answer, response):
     kind, mode = answer.get("kind"), answer.get("mode")
     if mode not in _VARIANTS.get(kind, set()):
         return unavailable
-    if kind == "short_text" and answer.get("reviewMode") == "self_review":
+    if kind == "extended_text" or (kind == "short_text" and answer.get("reviewMode") == "self_review"):
         if (not isinstance(response, str) or not response.strip()
                 or not _strings(answer.get("checklist")) or "acceptedValues" in answer):
             return unavailable
@@ -55,6 +76,8 @@ def compare_text_response(answer, response):
             normalize = str.casefold
         elif normalization == "trim_case_fold":
             normalize = lambda v: v.strip().casefold()
+        elif normalization == "dictation_words":
+            normalize = _dictation_words
         elif normalization == "sentence_form":
             def normalize(v):
                 # Approved only for explicitly unassessed orthographic formatting:
@@ -67,32 +90,100 @@ def compare_text_response(answer, response):
     try:
         if kind == "choice":
             options, keys = answer["options"], answer["correctKeys"]
-            if (not isinstance(options, dict) or not _strings(keys) or not _strings(response)
-                    or len(set(response)) != len(response) or not set(response) <= options.keys()
+            if (not isinstance(options, dict) or not _strings(keys)
                     or not set(keys) <= options.keys() or len(set(keys)) != len(keys)
-                    or not answer["minSelections"] <= len(response) <= answer["maxSelections"]
-                    or (mode == "single" and (len(response) != 1 or len(keys) != 1))):
+                    or not answer["minSelections"] <= len(keys) <= answer["maxSelections"]):
                 return unavailable
-            matched = set(response) == set(keys)
+            if mode == "position_set":
+                positions = answer["positions"]
+                expected = {p["key"]: p["correctOptionKey"] for p in positions}
+                if (len(expected) != len(positions) or len(positions) != len(keys)
+                        or set(expected.values()) != set(keys)
+                        or not isinstance(response, dict) or response.keys() != expected.keys()
+                        or not set(response.values()) <= options.keys()
+                        or (answer["optionReuse"] == "forbidden"
+                            and len(set(response.values())) != len(response))):
+                    return unavailable
+                matched = response == expected
+            else:
+                if (not _strings(response) or len(set(response)) != len(response)
+                        or not set(response) <= options.keys()
+                        or not answer["minSelections"] <= len(response) <= answer["maxSelections"]
+                        or (mode == "single" and (len(response) != 1 or len(keys) != 1))):
+                    return unavailable
+                matched = set(response) == set(keys)
         elif kind == "fill_blank":
             blanks = answer["blanks"]
             if (not isinstance(blanks, dict) or not blanks or not isinstance(response, dict)
-                    or response.keys() != blanks.keys() or answer.get("ambiguity") != "none"
-                    or any(b.get("contextAlternatives") for b in blanks.values())):
+                    or response.keys() != blanks.keys() or answer.get("ambiguity") != "none"):
+                # Natural-language conditions have no deterministic resolution
+                # contract. Authoring may retain them; keyed comparison cannot.
                 return unavailable
-            matched = all([matches(response[k], b["acceptedValues"]) for k, b in blanks.items()])
+            if "acceptedResponseSets" in answer:
+                sets = reviewed_blank_sets(answer)
+                if sets is None:
+                    return unavailable
+                if mode == "typed":
+                    matched = any(all([matches(response[k], [row[k]]) for k in blanks]) for row in sets)
+                else:
+                    if (not set(response.values()) <= answer["options"].keys()
+                            or (answer["optionReuse"] == "forbidden" and len(set(response.values())) != len(response))):
+                        return unavailable
+                    matched = response in sets
+            elif any(b.get("contextAlternatives") for b in blanks.values()):
+                return unavailable
+            elif mode == "typed":
+                matched = all([matches(response[k], b["acceptedValues"]) for k, b in blanks.items()])
+            else:
+                options = answer["options"]
+                if (not isinstance(options, dict) or not set(response.values()) <= options.keys()
+                        or any(not _strings(b["acceptedOptionIds"])
+                               or not set(b["acceptedOptionIds"]) <= options.keys() for b in blanks.values())
+                        or (answer["optionReuse"] == "forbidden"
+                            and len(set(response.values())) != len(response))):
+                    return unavailable
+                matched = all(response[k] in b["acceptedOptionIds"] for k, b in blanks.items())
         elif kind == "short_text":
-            if answer.get("spelling") != "strict":
+            if answer.get("spelling") != "strict" or not isinstance(response, str):
                 return unavailable
+            if "wordCount" in answer:
+                bounds = answer["wordCount"]
+                if not bounds.get("minimum", 0) <= len(response.split()) <= bounds["maximum"]:
+                    return unavailable
             matched = matches(response, answer["acceptedValues"])
+            if normalization == "dictation_words":
+                actual = _dictation_words(response)
+                reference = actual if matched else _dictation_words(answer["acceptedValues"][0])
+                return {"status": "key_match" if matched else "key_mismatch",
+                        "wordDiff": _dictation_diff(reference, actual),
+                        "reference": reference, "actual": actual,
+                        "limitation": "Text alignment only; no acoustic, semantic or partial-credit judgment."}
         elif kind == "matching_ordering":
             tokens = answer["tokens"]
-            sequences = [answer["sequence"], *answer.get("alternativeSequences", [])]
-            if (answer.get("relationMode") != "complete_order" or not isinstance(tokens, dict)
-                    or not _strings(response) or Counter(response) != Counter(tokens.keys())
-                    or any(not _strings(seq) or Counter(seq) != Counter(tokens.keys()) for seq in sequences)):
+            relation = answer.get("relationMode")
+            if not isinstance(tokens, dict):
                 return unavailable
-            matched = any([tokens[k] for k in response] == [tokens[k] for k in seq] for seq in sequences)
+            if mode == "matching" and relation == "pairing":
+                rows = answer["relations"]
+                expected = {row["from"]: row["to"] for row in rows}
+                if (not expected or len(expected) != len(rows)
+                        or not (expected.keys() | set(expected.values())) <= tokens.keys()
+                        or not isinstance(response, dict) or response.keys() != expected.keys()
+                        or not set(response.values()) <= tokens.keys()
+                        or (answer["optionReuse"] == "forbidden" and
+                            (len(set(expected.values())) != len(expected)
+                             or len(set(response.values())) != len(response)))):
+                    return unavailable
+                matched = response == expected
+            elif mode == "ordering" and relation == "complete_order":
+                sequences = [answer["sequence"], *answer.get("alternativeSequences", [])]
+                if (not _strings(response) or Counter(response) != Counter(tokens.keys())
+                        or any(not _strings(seq) or Counter(seq) != Counter(tokens.keys()) for seq in sequences)):
+                    return unavailable
+                matched = any([tokens[k] for k in response] == [tokens[k] for k in seq] for seq in sequences)
+            else:
+                # A policy reference is not proof of an authorized partial-credit rule.
+                return unavailable
         else:
             return unavailable
     except (KeyError, TypeError, ValueError, AttributeError):
@@ -112,7 +203,99 @@ def independent_family_valid(recipe, answer, family):
                 for k in ("solutionFamily", "stimulusFamily"))
             and family.get("conditions") == "unassisted_closed"
             and answer.get("reviewMode") != "self_review"
+            and answer.get("kind") not in ("extended_text", "speech_response")
+            and not (answer.get("kind") == "fill_blank" and
+                     (answer.get("ambiguity") != "none" or ((any(b.get("contextAlternatives") for b in answer.get("blanks", {}).values())
+                       or "acceptedResponseSets" in answer) and reviewed_blank_sets(answer) is None)))
+            and answer.get("relationMode") != "adjacency"
             and not (recipe == "N1-01" and answer.get("kind") == "fill_blank"))
+
+
+def _materialize_sources(brief, recipe_contract, kind, item_ref, shared_index):
+    """Prepare sources and not-generated media specs using existing DATA-03/04."""
+    inputs = brief["sourceInputs"]
+    _require(isinstance(inputs, list) and bool(inputs), "SOURCE_INPUTS_REQUIRED")
+    modes, sources, bindings, extra = [], [], [], []
+    for n, source in enumerate(inputs):
+        _require(isinstance(source, dict) and
+                 set(source) <= {"modality", "content", "sourceRef", "sharedId", "sharedRevision", "mediaSpec"},
+                 "SOURCE_INPUT_INVALID")
+        modality, content, source_ref = source["modality"], source["content"], source["sourceRef"]
+        _require(modality in recipe_contract.source_modes and isinstance(content, dict)
+                 and isinstance(source_ref, str) and source_ref.strip(), "SOURCE_MODALITY_MISMATCH")
+        content_kinds = {"text": {"text", "segments", "transcript"},
+                         "structured_text": {"table", "chart_facts"},
+                         "audio": {"text", "transcript"},
+                         "image": {"scene", "table", "chart_facts"}}
+        _require(content.get("kind") in content_kinds[modality], "SOURCE_CONSTRUCT_MISMATCH")
+        modes.append(modality)
+        provenance = {"sourceRef": source_ref}
+        if "sharedId" in source or "sharedRevision" in source:
+            _require("sharedId" in source and type(source.get("sharedRevision")) is int
+                     and source["sharedRevision"] >= 1, "SHARED_SOURCE_IDENTITY_INVALID")
+            ref = {"scope": "canonical", "targetKind": "stimulus",
+                   "id": source["sharedId"], "revision": source["sharedRevision"]}
+            record = {"kind": "stimulus", "schemaVersion": 1, "id": ref["id"],
+                      "revision": ref["revision"], "lifecycle": {"state": "current"},
+                      "provenance": provenance, "content": content}
+            identity = (ref["id"], ref["revision"])
+            _require(identity not in shared_index or shared_index[identity] == record,
+                     "SHARED_SOURCE_REVISION_CONFLICT")
+            shared_index[identity] = record
+            if record not in extra:
+                extra.append(record)
+            binding = {"binding": "shared", "ref": ref}
+            _require(binding not in sources, "DUPLICATE_SHARED_SOURCE")
+            sources.append(binding)
+            bindings.append(deepcopy(binding))
+            media_binding = deepcopy(binding)
+        else:
+            sources.append({"binding": "embedded", "content": content, "provenance": provenance})
+            bindings.append({"binding": "embedded", "itemRevision": item_ref["revision"]})
+            media_binding = {"binding": "embedded", "itemRef": item_ref, "sourceIndex": n}
+        if modality in ("audio", "image"):
+            spec = source.get("mediaSpec")
+            _require(isinstance(spec, dict) and not set(spec) & {
+                "kind", "schemaVersion", "sourceBinding", "provenance", "assetState",
+                "generation", "sourceFacts"}, "MEDIA_SPECIFICATION_REQUIRED_OR_INVALID")
+            record = {**deepcopy(spec), "kind": modality + "_source", "schemaVersion": 1,
+                      "sourceBinding": media_binding, "provenance": provenance,
+                      "assetState": "not_generated"}
+            if modality == "audio":
+                record["generation"] = "local_edge_tts_authoring_only"
+                if brief["recipe"].startswith("N3-"):
+                    _require(_strings(record.get("sourceCriticalCues"))
+                             and isinstance(record.get("speakers"), list)
+                             and bool(record["speakers"])
+                             and all(isinstance(s, dict) and isinstance(s.get("accent"), str)
+                                     and s["accent"].strip() for s in record["speakers"]),
+                             "ACOUSTIC_TARGET_OR_VARIETY_REQUIRED")
+            else:
+                record["sourceFacts"] = content
+            extra.append(record)
+        else:
+            _require("mediaSpec" not in source, "UNDECLARED_MEDIA_SPECIFICATION")
+    recipe = brief["recipe"]
+    if recipe == "T1-40":
+        _require(len(inputs) >= 2 and "text" in modes
+                 and len({source["sourceRef"] for source in inputs}) == len(inputs)
+                 and len({_hash(source["content"]) for source in inputs}) == len(inputs),
+                 "DISTINCT_SYNTHESIS_SOURCES_REQUIRED")
+    elif recipe == "K3-27":
+        _require("text" in modes, "READ_ALOUD_TEXT_REQUIRED")
+        # A reference model is optional and must reproduce the supplied text.
+        texts = [source["content"] for source in inputs if source["modality"] == "text"]
+        _require(len(texts) == 1 and all(source["content"] == texts[0]
+                 for source in inputs if source["modality"] == "audio"),
+                 "READ_ALOUD_MODEL_SOURCE_MISMATCH")
+    elif recipe not in ("N3-11", "N3-12", "K3-31"):
+        _require(len(inputs) == 1, "RECIPE_SOURCE_CARDINALITY_INVALID")
+    if recipe == "N3-12" and kind == "matching_ordering":
+        _require(len(inputs) >= 2, "IPA_MATCHING_SOURCES_REQUIRED")
+    scope = ("text_source_preparation" if kind == "speech_response" or
+             any(mode in ("audio", "image") for mode in modes) else "text_activity")
+    _require(brief.get("qualificationScope", scope) == scope, "QUALIFICATION_SCOPE_MISMATCH")
+    return sources, bindings, extra, modes, scope
 
 
 def produce_text_cohort(briefs, *, ledger, lexical_schemas, schemas, authority, historical=False):
@@ -122,14 +305,25 @@ def produce_text_cohort(briefs, *, ledger, lexical_schemas, schemas, authority, 
         "INVALID_LEDGER")
     index = {r["_id"]: {**r, "revision": r.get("revision", 1)} for r in ledger["records"]}
     _require(isinstance(briefs, list) and bool(briefs), "EMPTY_COHORT")
-    drafts, ids = [], set()
+    drafts, ids, shared_index = [], set(), {}
     for brief in briefs:
         b = deepcopy(brief)
         recipe, objective, response = b["recipe"], b["objective"], b["response"]
         kind, mode = response["interactionKind"], response["variant"]
-        _require((recipe, kind) in TEXT_BRANCHES and mode in _VARIANTS[kind], "DEFERRED_BRANCH")
+        expanded = "sourceInputs" in b
+        recipe_contract = authority.recipes.get(recipe)
+        _require(recipe_contract is not None and kind in recipe_contract.branches
+                 and mode in _VARIANTS.get(kind, ()), "PRODUCT_RECIPE_RESPONSE_MISMATCH")
+        if expanded:
+            _require(not historical and bool(recipe_contract.source_modes), "SOURCE_AUTHORITY_UNVERIFIED")
+        else:
+            _require((recipe, kind) in TEXT_BRANCHES and mode in _LEGACY_VARIANTS[kind]
+                     and "qualificationScope" not in b, "DEFERRED_BRANCH")
         _require(b["answer"].get("normalization") != "sentence_form" or
                  (recipe=="K4-32" and kind=="short_text" and b["answer"].get("reviewMode")!="self_review"),
+                 "NORMALIZATION_SCOPE_INVALID")
+        _require(b["answer"].get("normalization") != "dictation_words" or
+                 (recipe == "K1-16" and kind == "short_text" and expanded),
                  "NORMALIZATION_SCOPE_INVALID")
         _require(objective in authority.objectives and
                  (recipe, kind) in authority.objectives[objective].supported and
@@ -191,10 +385,21 @@ def produce_text_cohort(briefs, *, ledger, lexical_schemas, schemas, authority, 
                 closure.append(entry)
         _require(bool(bindings), "EMPTY_INSTRUCTIONAL_KNOWLEDGE")
         rev, provenance = b["revision"], {"sourceRef": b["sourceRef"]}
+        item_ref = {"scope": "canonical", "targetKind": "foundation_item", "id": b["itemId"], "revision": rev}
+        if expanded:
+            sources, source_bindings, extra, modes, scope = _materialize_sources(
+                b, recipe_contract, kind, item_ref, shared_index)
+            _require(b["role"] != "independent" or scope == "text_activity", "INDEPENDENT_MEDIA_USE_INVALID")
+            if recipe == "K1-16" and kind == "short_text" and b["answer"].get("normalization") == "dictation_words":
+                transcript = next(record["transcript"] for record in extra if record["kind"] == "audio_source")
+                _require(_dictation_words(b["answer"]["acceptedValues"][0]) == _dictation_words(transcript),
+                         "DICTATION_REFERENCE_TRANSCRIPT_MISMATCH")
+        else:
+            sources = [{"binding": "embedded", "content": b["stimulus"], "provenance": provenance}]
+            source_bindings, extra = [{"binding": "embedded", "itemRevision": rev}], []
         item = {"kind": "foundation_item", "schemaVersion": 1, "id": b["itemId"], "revision": rev,
                 "lifecycle": {"state": "current"}, "provenance": provenance,
-                "prompt": b["prompt"], "sources": [{"binding": "embedded", "content": b["stimulus"],
-                                                       "provenance": provenance}],
+                "prompt": b["prompt"], "sources": sources,
                 "response": response, "answerSpecRef": {"id": b["answerId"], "revision": rev},
                 "recipeCode": recipe, "primaryCompetency": recipe[:2],
                 "objectiveRefs": [{"competency": recipe[:2], "productRef": {
@@ -205,16 +410,16 @@ def produce_text_cohort(briefs, *, ledger, lexical_schemas, schemas, authority, 
         if not historical:
             item["knowledgeBindingVersion"] = 2
         spec = {"kind": "answer_spec", "schemaVersion": 1, "id": b["answerId"], "revision": rev,
-                "itemRef": {"scope": "canonical", "targetKind": "foundation_item",
-                            "id": b["itemId"], "revision": rev},
-                "response": response, "sourceBindings": [{"binding": "embedded", "itemRevision": rev}],
+                "itemRef": item_ref,
+                "response": response, "sourceBindings": source_bindings,
                 "provenance": provenance, "answer": b["answer"], "explanationVi": b["explanationVi"]}
-        validation = validate_whole_app([item, spec], schemas=schemas,
+        records = [item, spec, *extra]
+        validation = validate_whole_app(records, schemas=schemas,
             canonical_records=tuple(index[k] for k in sorted(seen)), trusted_foundation_authorities=(authority,))
         _require(validation["status"] == "PASS", str(validation["diagnostics"]))
         draft = {"candidateId": b["candidateId"], "revision": rev, "recipe": recipe,
                  "objective": objective, "construct": b["construct"], "role": b["role"],
-                 "records": [item, spec], "provenance": b["provenance"],
+                 "records": records, "provenance": b["provenance"],
                  "dependencies": [{"id": x["ref"]["id"], "revision": x["ref"]["revision"],
                                    "recordDigest": x["recordDigest"],
                                    **({"role":x["role"]} if "role" in x else {})} for x in closure],
@@ -224,6 +429,9 @@ def produce_text_cohort(briefs, *, ledger, lexical_schemas, schemas, authority, 
             draft["contractVersion"] = "foundation-text/v2"
             if "family" in b:
                 draft["family"] = deepcopy(b["family"])
+        if expanded:
+            draft["qualificationScope"] = scope
+            draft["sourceModalities"] = modes
         draft["snapshotDigest"] = _hash(draft)
         drafts.append(draft)
     return drafts

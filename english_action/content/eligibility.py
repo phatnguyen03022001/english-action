@@ -5,6 +5,7 @@ snapshot, and independent QA, source, rights, policy and dependency verifiers.
 JSON labels and mechanical projection are not authority.
 """
 from copy import deepcopy
+from .whole_app_semantics import reviewed_blank_sets
 from datetime import datetime, timezone
 import re
 from typing import Callable
@@ -409,9 +410,19 @@ def _foundation_qa_findings(item, packet, evaluation, blind):
     if "family" in packet:
         if not finding(checks.get("familyEquivalence"), packet.get("family")):
             return False
+    shared = item["content"].get("sharedSources", [])
+    media = item["content"].get("mediaSpecifications", [])
+    if shared and not finding(checks.get("sharedSourceReview"), shared):
+        return False
+    if media and not finding(checks.get("mediaSpecificationReview"), media):
+        return False
+    if "sourceModalities" in packet and not finding(checks.get("sourceModalities"), packet["sourceModalities"]):
+        return False
     structured = [source["content"] for source in core["sources"]
                   if source.get("binding") == "embedded"
                   and source["content"].get("kind") in ("table", "chart_facts")]
+    structured.extend(source["content"] for source in shared
+                      if source["content"].get("kind") in ("table", "chart_facts"))
     if structured and not finding(checks.get("sourceInterpretation"), structured):
         return False
     kind = answer["kind"]
@@ -432,10 +443,30 @@ def _foundation_qa_findings(item, packet, evaluation, blind):
     elif kind == "fill_blank":
         # Current producer supports independent blanks only; contextual cross-blank
         # alternatives must not silently be reduced to a Cartesian key.
-        if answer.get("ambiguity") != "none" or any(
-                v.get("contextAlternatives") for v in answer["blanks"].values()):
+        contextual = any(v.get("contextAlternatives") for v in answer["blanks"].values())
+        sets = reviewed_blank_sets(answer)
+        if answer.get("ambiguity") != "none" or ((contextual or "acceptedResponseSets" in answer) and sets is None):
             return False
-        expected = {k:v["acceptedValues"] for k,v in answer["blanks"].items()}
+        field = "acceptedValues" if answer["mode"] == "typed" else "acceptedOptionIds"
+        expected = sets if sets is not None else {k:v[field] for k,v in answer["blanks"].items()}
+        if sets is not None and not finding(checks.get("contextualAlternativesReview"),
+                {"blanks": answer["blanks"], "acceptedResponseSets": sets}):
+            return False
+        if field == "acceptedOptionIds":
+            findings = evaluation.get("blankOptionFindings")
+            allowed = ({k: {row[k] for row in sets} for k in answer["blanks"]}
+                       if sets is not None else expected)
+            if not isinstance(findings, dict) or set(findings) != set(allowed):
+                return False
+            for blank, keys in allowed.items():
+                options = findings[blank]
+                if not isinstance(options, dict) or set(options) != set(answer["options"]):
+                    return False
+                for key, label in answer["options"].items():
+                    row = options[key]
+                    if (not isinstance(row, dict) or row.get("option") != label
+                            or row.get("valid") is not (key in keys) or not rationale(row.get("reason"))):
+                        return False
     elif kind == "matching_ordering":
         if answer["relationMode"] == "complete_order":
             expected = [answer["sequence"], *answer.get("alternativeSequences", [])]
@@ -489,7 +520,10 @@ def _foundation_qa_findings(item, packet, evaluation, blind):
 def _foundation_claim_digests(item, packet):
     core, answer = item["content"]["item"], item["content"]["answerSpec"]
     # Bind material assertions and reviewed response alternatives separately.
-    return {**{"/content/item/" + k: _hash(core[k]) for k in
+    return {**{"/content/" + k: _hash(item["content"][k])
+                for k in ("sharedSources", "mediaSpecifications") if k in item["content"]},
+            **({"/sourceModalities": _hash(packet["sourceModalities"])} if "sourceModalities" in packet else {}),
+            **{"/content/item/" + k: _hash(core[k]) for k in
                ("prompt", "sources", "knowledgeOperation", "knowledgeBindings", "response")},
             **{"/content/answerSpec/answer/" + k: _hash(v) for k, v in answer["answer"].items()},
             "/content/answerSpec/explanationVi": _hash(answer["explanationVi"]),
@@ -521,8 +555,49 @@ def prepare_foundation_text_review(snapshot, *, verify_snapshot):
             or draft["correctionRoundsUsed"] != draft["revision"] - 1
             or not isinstance(draft["provenance"].get("currentAuthoring"), dict)):
         raise ValueError("FACTORY_SNAPSHOT_INVALID")
-    core, answer = draft["records"]
+    core, answer, *extras = draft["records"]
     branch = core["response"]["interactionKind"]
+    shared = [record for record in extras if record["kind"] == "stimulus"]
+    media = [record for record in extras if record["kind"] in ("audio_source", "image_source")]
+    if len(shared) + len(media) != len(extras):
+        raise ValueError("FACTORY_SOURCE_RECORD_INVALID")
+    modes = draft.get("sourceModalities")
+    if modes is not None:
+        index = {(record["id"], record["revision"]): record for record in shared}
+        if (not isinstance(modes, list) or len(modes) != len(core["sources"])
+                or len(index) != len(shared)):
+            raise ValueError("FACTORY_SOURCE_MODALITY_INVALID")
+        consumed, expected_media = set(), []
+        for n, (mode, source) in enumerate(zip(modes, core["sources"])):
+            if source["binding"] == "shared":
+                identity = (source["ref"]["id"], source["ref"]["revision"])
+                if identity not in index:
+                    raise ValueError("FACTORY_SHARED_SOURCE_MISSING")
+                consumed.add(identity)
+                content = index[identity]["content"]
+                media_binding = source
+            elif source["binding"] == "embedded":
+                content = source["content"]
+                media_binding = {"binding": "embedded", "itemRef": answer["itemRef"], "sourceIndex": n}
+            else:
+                raise ValueError("FACTORY_SOURCE_BINDING_INVALID")
+            allowed = {"text": {"text", "segments", "transcript"},
+                       "structured_text": {"table", "chart_facts"},
+                       "audio": {"text", "transcript"},
+                       "image": {"scene", "table", "chart_facts"}}
+            if content["kind"] not in allowed.get(mode, ()):
+                raise ValueError("FACTORY_SOURCE_CONSTRUCT_INVALID")
+            if mode in ("audio", "image"):
+                expected_media.append((mode + "_source", media_binding))
+        actual_media = [(record["kind"], record["sourceBinding"]) for record in media
+                        if record.get("assetState") == "not_generated"]
+        if consumed != set(index) or actual_media != expected_media or len(actual_media) != len(media):
+            raise ValueError("FACTORY_MEDIA_BINDING_INVALID")
+        derived_scope = ("text_source_preparation" if media or branch == "speech_response" else "text_activity")
+        if draft.get("qualificationScope") != derived_scope:
+            raise ValueError("FACTORY_QUALIFICATION_SCOPE_INVALID")
+    elif extras:
+        raise ValueError("FACTORY_SOURCE_MODALITY_REQUIRED")
     scope = draft.get("qualificationScope")
     if scope is None:
         if (draft["recipe"], branch) not in TEXT_BRANCHES:
@@ -530,9 +605,9 @@ def prepare_foundation_text_review(snapshot, *, verify_snapshot):
     elif (scope not in ("text_activity", "text_source_preparation")
           or draft.get("contractVersion") != "foundation-text/v2"
           or not core["sources"]
-          or any(source.get("binding") != "embedded" or
+          or (modes is None and any(source.get("binding") != "embedded" or
                  source["content"].get("kind") not in ("text","segments","transcript","table","chart_facts")
-                 for source in core["sources"])):
+                 for source in core["sources"]))):
         raise ValueError("FACTORY_QUALIFICATION_SCOPE_INVALID")
     if (branch == "speech_response" and scope != "text_source_preparation"):
         raise ValueError("FACTORY_MEDIA_REQUIRED")
@@ -550,6 +625,10 @@ def prepare_foundation_text_review(snapshot, *, verify_snapshot):
             or not independent_family_valid(draft["recipe"], answer["answer"], draft.get("family"))):
         raise ValueError("INDEPENDENT_FAMILY_INVALID")
     content = {"item": core, "answerSpec": answer}
+    if shared:
+        content["sharedSources"] = shared
+    if media:
+        content["mediaSpecifications"] = media
     item = {"candidateId": draft["candidateId"], "recipe": draft["recipe"],
             "revision": draft["revision"], "sourceRef": core["provenance"]["sourceRef"],
             "sourceRevision": draft["revision"], "status": "HOLD",
@@ -565,6 +644,14 @@ def prepare_foundation_text_review(snapshot, *, verify_snapshot):
                            **{k: answer["answer"][k] for k in ("options", "tokens") if k in answer["answer"]}},
               "factoryBindingDigest": item["factoryBindingDigest"], "role": draft["role"],
               "productAuthority": snapshot["productAuthority"], "policyAuthority": snapshot["policyAuthority"]}
+    if shared:
+        packet["stimulus"]["sharedSources"] = shared
+    if media:
+        # Preparation review sees scripts and source specs, not keyed regions.
+        packet["stimulus"]["mediaSpecifications"] = [
+            {k:v for k,v in record.items() if k != "answerRegions"} for record in media]
+    if modes is not None:
+        packet["sourceModalities"] = modes
     if "family" in draft:
         packet["family"] = deepcopy(draft["family"])
     if scope is not None:
@@ -596,6 +683,19 @@ def assess_foundation_text(snapshot, *, verify_snapshot=None, **evidence):
     result = _assess_bound(handoff["candidate"], handoff["blindPacket"], handoff["binding"],
                            handoff["binding"]["correctionRoundsUsed"], n2=False,
                            dependencies=handoff["dependencies"], **evidence)
+    answer = handoff["candidate"]["content"]["answerSpec"]["answer"]
+    limitation = None
+    if answer["kind"] == "fill_blank" and (answer.get("ambiguity") != "none" or
+            ((any(v.get("contextAlternatives") for v in answer["blanks"].values())
+              or "acceptedResponseSets" in answer) and reviewed_blank_sets(answer) is None)):
+        limitation = "CONTEXTUAL_ANSWER_POLICY_UNRESOLVED"
+    elif answer.get("relationMode") == "adjacency":
+        limitation = "PARTIAL_CREDIT_POLICY_UNVERIFIED"
+    if limitation:
+        if result["outcome"] != "REJECTED":
+            result["outcome"] = "HOLD"
+        result["consumerSnapshot"] = None
+        result["reasons"] = sorted(set(result["reasons"] + [limitation]))
     if snapshot["draft"].get("contractVersion") != "foundation-text/v2":
         result["outcome"] = "HOLD"
         result["consumerSnapshot"] = None

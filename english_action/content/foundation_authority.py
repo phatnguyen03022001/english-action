@@ -20,9 +20,11 @@ class RecipeContract:
     primary: str
     branches: frozenset[str]
     operation_digest: str
+    source_modes: frozenset[str] = frozenset()
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "branches", frozenset(self.branches))
+        object.__setattr__(self, "source_modes", frozenset(self.source_modes))
 
 
 @dataclass(frozen=True)
@@ -60,6 +62,7 @@ def _valid(authority: FoundationAuthority) -> bool:
                 or not isinstance(recipe.primary, str) or not recipe.primary
                 or not recipe.branches
                 or not all(isinstance(branch, str) and branch for branch in recipe.branches)
+                or not recipe.source_modes <= {"text", "audio", "image", "structured_text"}
                 or not isinstance(recipe.operation_digest, str)
                 or not re.fullmatch(r"[0-9a-f]{64}", recipe.operation_digest)):
             return False

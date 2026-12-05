@@ -241,9 +241,9 @@ def generate_v2(v1: dict, reg: dict) -> dict:
     kind = result["$id"].split("/")[-1].removesuffix(".schema.json")
     result["properties"].update(extra.get(kind, {}))
     if kind == "construction":
-        # Independent grammatical/pragmatic operations are constructions without
+        # Independent linguistic and discourse operations are constructions without
         # an invented lexical sense. Historical sense-bound records are unchanged.
-        result["properties"].update(operationKind={"enum": ["grammar", "pragmatic"]},
+        result["properties"].update(operationKind={"enum": ["grammar", "pragmatic", "phonological", "orthographic", "discourse"]},
                                     explanationVi=s)
         result["required"].remove("senseId")
         result["allOf"].append({

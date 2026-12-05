@@ -6,6 +6,34 @@ def _duplicate(sequence: list) -> bool:
     return len(sequence) != len(set(sequence))
 
 
+def reviewed_blank_sets(answer):
+    """Exact jointly valid alternatives; never interpret a free-text condition."""
+    sets = answer.get("acceptedResponseSets")
+    blanks = answer.get("blanks")
+    field = "acceptedValues" if answer.get("mode") == "typed" else "acceptedOptionIds"
+    if not isinstance(sets, list) or not sets or not isinstance(blanks, dict) or not blanks:
+        return None
+    try:
+        projected = {k: set(v[field]) | {x for alt in v.get("contextAlternatives", ())
+                     for x in alt[field]} for k, v in blanks.items()}
+        if any(not isinstance(row, dict) or row.keys() != blanks.keys()
+               or any(not isinstance(v, str) or not v.strip() or v not in projected[k]
+                      for k, v in row.items()) for row in sets):
+            return None
+        if len({tuple(sorted(row.items())) for row in sets}) != len(sets):
+            return None
+        if any({row[k] for row in sets} != values for k, values in projected.items()):
+            return None
+        if field == "acceptedOptionIds" and (
+                any(not values <= answer["options"].keys() for values in projected.values())
+                or (answer.get("optionReuse") == "forbidden"
+                    and any(_duplicate(list(row.values())) for row in sets))):
+            return None
+        return sets
+    except (KeyError, TypeError, AttributeError):
+        return None
+
+
 def check_bounded_word_count(record, state, item=None, *, owner=None) -> None:
     """Check declared bounds; Foundation counts whitespace-delimited units only."""
     answer = record.get("answer", {})
@@ -72,7 +100,8 @@ def _response_check(record, state) -> None:
             state.add("ANSWER_CARDINALITY", record, "answer/correctKeys")
         if answer.get("mode") == "position_set":
             positions = answer.get("positions", ())
-            if len(positions) != len(keys) or {p["correctOptionKey"] for p in positions} != set(keys):
+            if (len(positions) != len(keys) or _duplicate([p["key"] for p in positions])
+                    or {p["correctOptionKey"] for p in positions} != set(keys)):
                 state.add("ANSWER_POSITION_BINDING", record, "answer/positions")
     elif kind == "fill_blank":
         options = answer.get("options", {})
@@ -80,11 +109,14 @@ def _response_check(record, state) -> None:
         if not blanks:
             state.add("ANSWER_BLANK_MISSING", record, "answer/blanks")
         for key, blank in blanks.items():
-            for option in blank.get("acceptedOptionIds", ()):
+            for option in [*blank.get("acceptedOptionIds", ()), *[v for alt in blank.get("contextAlternatives", ()) for v in alt.get("acceptedOptionIds", ())]]:
                 if option not in options:
                     state.add("ANSWER_OPTION_MISSING", record, f"answer/blanks/{key}")
+        if "acceptedResponseSets" in answer and (
+                record["itemRef"]["targetKind"] != "foundation_item" or reviewed_blank_sets(answer) is None):
+            state.add("ANSWER_CONTEXTUAL_SET_INVALID", record, "answer/acceptedResponseSets")
         if answer["mode"] in ("dropdown", "drag_drop"):
-            if answer.get("optionReuse") == "forbidden":
+            if answer.get("optionReuse") == "forbidden" and "acceptedResponseSets" not in answer:
                 accepted = [key for blank in blanks.values() for key in blank.get("acceptedOptionIds", ())]
                 if _duplicate(accepted):
                     state.add("ANSWER_REUSE_INVALID", record, "answer/blanks")
@@ -122,7 +154,12 @@ def _response_check(record, state) -> None:
                 seen.add(identity)
         elif "alternativeSequences" in answer:
             state.add("ANSWER_MODE_MISMATCH", record, "answer/alternativeSequences")
-        for relation in answer.get("relations", ()):
+        relations = answer.get("relations", ())
+        if record["itemRef"]["targetKind"] == "foundation_item" and answer.get("relationMode") == "pairing":
+            if (_duplicate([r["from"] for r in relations])
+                    or (answer.get("optionReuse") == "forbidden" and _duplicate([r["to"] for r in relations]))):
+                state.add("ANSWER_PAIRING_AMBIGUOUS", record, "answer/relations")
+        for relation in relations:
             if relation["from"] not in tokens or relation["to"] not in tokens:
                 state.add("ANSWER_TOKEN_MISSING", record, "answer/relations")
     elif kind == "speech_response":
@@ -142,6 +179,10 @@ def _response_check(record, state) -> None:
             if answer.get("normalization") == "sentence_form" and (
                     not isinstance(item,dict) or item.get("recipeCode")!="K4-32"):
                 state.add("NORMALIZATION_SCOPE_INVALID",record,"answer/normalization")
+            if answer.get("normalization") == "dictation_words" and (
+                    not isinstance(item, dict) or item.get("recipeCode") != "K1-16"
+                    or ref["targetKind"] != "foundation_item"):
+                state.add("NORMALIZATION_SCOPE_INVALID", record, "answer/normalization")
             check_bounded_word_count(record, state, item)
 
 
