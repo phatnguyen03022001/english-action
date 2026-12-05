@@ -54,6 +54,9 @@
       "multimodal_pin": "5ee05c37339a69e6f2d183f6028dd922fbc4226c",
       "production_target_from": "62d51daa245d649edaa96b04da9fea37f668c042",
       "production_target_pin": "60a0ff5693287bee6fbfc38abb65b88a7841dd9b",
+      "curriculum_enforcement_from": "c69b63a6d5b555d7a2fd2d5dda078cad1af0652d",
+      "curriculum_enforcement_pin": "892ab57830738b28962576b27bdee88986e57092",
+      "curriculum_enforcement_product_revision": "ea8bdd777dddfaa590bb0c2b831b83abe4ef5ba5",
       "historical_pins": [
         ["4e72321f5ab6b96f621925a8195ac69a550cfe6b", "c36ba2180346bdb7475154820332c5d04b941456"],
         ["830beabc80e7c5c7fda05c6b3ec673cf89ad0e76", "dbc99e56ec3e415629313c0d151db88bb58f9a20"],
