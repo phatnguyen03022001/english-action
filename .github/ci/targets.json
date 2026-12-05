@@ -52,6 +52,8 @@
       "full_catalog_pin": "09be3c21c91c0fa0ca8842ef16ddbf83cad74ccb",
       "multimodal_from": "cc11ec60deae6b8861f20ed5ebf07dde8a97d3a8",
       "multimodal_pin": "5ee05c37339a69e6f2d183f6028dd922fbc4226c",
+      "production_target_from": "62d51daa245d649edaa96b04da9fea37f668c042",
+      "production_target_pin": "60a0ff5693287bee6fbfc38abb65b88a7841dd9b",
       "historical_pins": [
         ["4e72321f5ab6b96f621925a8195ac69a550cfe6b", "c36ba2180346bdb7475154820332c5d04b941456"],
         ["830beabc80e7c5c7fda05c6b3ec673cf89ad0e76", "dbc99e56ec3e415629313c0d151db88bb58f9a20"],
