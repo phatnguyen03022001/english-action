@@ -247,6 +247,10 @@ def revision_targets(target, history):
     text_fields = {"text_foundation_from", "text_foundation_pin"}
     audit_fields = {"text_foundation_audit_from", "text_foundation_audit_pin"}
     shared_fields = {"shared_quality_from", "shared_quality_pin"}
+    catalog_fields = {"full_catalog_from", "full_catalog_pin"}
+    if catalog_fields.intersection(target):
+        if not catalog_fields.issubset(target) or not shared_fields.issubset(target):
+            raise Blocked("Incomplete full Foundation catalog adoption configuration")
     if shared_fields.intersection(target):
         if not shared_fields.issubset(target) or not audit_fields.issubset(target):
             raise Blocked("Incomplete shared Foundation quality adoption configuration")
@@ -408,6 +412,14 @@ def revision_targets(target, history):
             raise Blocked("Shared Foundation quality adoption SHA or pin invalid")
         for sha in history[history.index(boundary):]:
             result[sha] = {**result[sha], "pin":pin, "shared_quality_active":True}
+    if catalog_fields.issubset(target):
+        boundary = valid_sha(target["full_catalog_from"])
+        pin = valid_sha(target["full_catalog_pin"])
+        if (boundary not in history or history.index(boundary) <= history.index(target["shared_quality_from"])
+                or pin == target["shared_quality_pin"]):
+            raise Blocked("Full Foundation catalog adoption SHA or pin invalid")
+        for sha in history[history.index(boundary):]:
+            result[sha] = {**result[sha], "pin":pin, "full_catalog_active":True}
     return result
 
 
@@ -467,7 +479,7 @@ def historical_declared_pins(target, history, public_history):
     if not isinstance(boundaries, list) or not boundaries:
         raise Blocked("Invalid historical pin boundaries")
     pairs = list(boundaries)
-    for name in ("e02", "e03", "e04", "e05", "int02", "int01", "int03", "contract_gap", "eligibility", "text_foundation", "text_foundation_audit", "shared_quality"):
+    for name in ("e02", "e03", "e04", "e05", "int02", "int01", "int03", "contract_gap", "eligibility", "text_foundation", "text_foundation_audit", "shared_quality", "full_catalog"):
         if f"{name}_from" in target:
             pairs.append([target[f"{name}_from"], target.get(f"{name}_pin")])
     previous = -1
@@ -819,6 +831,11 @@ def verify(repo, sha, target, suite, token):
                 path = engine / "tests" / "test_shared_foundation_eligibility.py"
                 if not path.is_file() or path.is_symlink() or path.parent.is_symlink():
                     raise Blocked("Required shared Foundation quality regression unavailable; details redacted")
+            if target.get("full_catalog_active"):
+                for path in (integration / "test_foundation_catalog.py",
+                             engine / "tests" / "test_foundation_text_responses.py"):
+                    if not path.is_file() or path.is_symlink() or path.parent.is_symlink():
+                        raise Blocked("Required full Foundation catalog regression unavailable; details redacted")
             for n, revision in enumerate(target["e02_product_revisions"]):
                 product = root / f"product-authority-{n}"
                 checkout("english", valid_sha(revision), product, token)

@@ -48,6 +48,8 @@
       "text_foundation_audit_pin": "95ca923bf1d41affd2b6f814f9ec8523e8ad6a02",
       "shared_quality_from": "0da3852ed4947f2f350ef78adc389c18e7abde4e",
       "shared_quality_pin": "a62aa737f7dbae8cfdb373af6129746c5942c91b",
+      "full_catalog_from": "b695474c38e7c63310c605d629cb224a4efaff31",
+      "full_catalog_pin": "09be3c21c91c0fa0ca8842ef16ddbf83cad74ccb",
       "historical_pins": [
         ["4e72321f5ab6b96f621925a8195ac69a550cfe6b", "c36ba2180346bdb7475154820332c5d04b941456"],
         ["830beabc80e7c5c7fda05c6b3ec673cf89ad0e76", "dbc99e56ec3e415629313c0d151db88bb58f9a20"],
