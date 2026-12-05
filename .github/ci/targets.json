@@ -57,6 +57,8 @@
       "curriculum_enforcement_from": "c69b63a6d5b555d7a2fd2d5dda078cad1af0652d",
       "curriculum_enforcement_pin": "892ab57830738b28962576b27bdee88986e57092",
       "curriculum_enforcement_product_revision": "ea8bdd777dddfaa590bb0c2b831b83abe4ef5ba5",
+      "curriculum_media_fix_from": "09436e0127f31f28e511f852ef95e99bc42c25c0",
+      "curriculum_media_fix_pin": "36f5b1d66cfbab669a8a320b7176281f2a312f6a",
       "historical_pins": [
         ["4e72321f5ab6b96f621925a8195ac69a550cfe6b", "c36ba2180346bdb7475154820332c5d04b941456"],
         ["830beabc80e7c5c7fda05c6b3ec673cf89ad0e76", "dbc99e56ec3e415629313c0d151db88bb58f9a20"],
