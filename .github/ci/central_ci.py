@@ -248,6 +248,10 @@ def revision_targets(target, history):
     audit_fields = {"text_foundation_audit_from", "text_foundation_audit_pin"}
     shared_fields = {"shared_quality_from", "shared_quality_pin"}
     catalog_fields = {"full_catalog_from", "full_catalog_pin"}
+    multimodal_fields = {"multimodal_from", "multimodal_pin"}
+    if multimodal_fields.intersection(target):
+        if not multimodal_fields.issubset(target) or not catalog_fields.issubset(target):
+            raise Blocked("Incomplete multimodal Foundation adoption configuration")
     if catalog_fields.intersection(target):
         if not catalog_fields.issubset(target) or not shared_fields.issubset(target):
             raise Blocked("Incomplete full Foundation catalog adoption configuration")
@@ -420,6 +424,14 @@ def revision_targets(target, history):
             raise Blocked("Full Foundation catalog adoption SHA or pin invalid")
         for sha in history[history.index(boundary):]:
             result[sha] = {**result[sha], "pin":pin, "full_catalog_active":True}
+    if multimodal_fields.issubset(target):
+        boundary = valid_sha(target["multimodal_from"])
+        pin = valid_sha(target["multimodal_pin"])
+        if (boundary not in history or history.index(boundary) <= history.index(target["full_catalog_from"])
+                or pin == target["full_catalog_pin"]):
+            raise Blocked("Multimodal Foundation adoption SHA or pin invalid")
+        for sha in history[history.index(boundary):]:
+            result[sha] = {**result[sha], "pin":pin, "multimodal_active":True}
     return result
 
 
@@ -479,7 +491,7 @@ def historical_declared_pins(target, history, public_history):
     if not isinstance(boundaries, list) or not boundaries:
         raise Blocked("Invalid historical pin boundaries")
     pairs = list(boundaries)
-    for name in ("e02", "e03", "e04", "e05", "int02", "int01", "int03", "contract_gap", "eligibility", "text_foundation", "text_foundation_audit", "shared_quality", "full_catalog"):
+    for name in ("e02", "e03", "e04", "e05", "int02", "int01", "int03", "contract_gap", "eligibility", "text_foundation", "text_foundation_audit", "shared_quality", "full_catalog", "multimodal"):
         if f"{name}_from" in target:
             pairs.append([target[f"{name}_from"], target.get(f"{name}_pin")])
     previous = -1
@@ -836,6 +848,10 @@ def verify(repo, sha, target, suite, token):
                              engine / "tests" / "test_foundation_text_responses.py"):
                     if not path.is_file() or path.is_symlink() or path.parent.is_symlink():
                         raise Blocked("Required full Foundation catalog regression unavailable; details redacted")
+            if target.get("multimodal_active"):
+                path = integration / "test_multimodal_foundation.py"
+                if not path.is_file() or path.is_symlink() or path.parent.is_symlink():
+                    raise Blocked("Required multimodal Foundation regression unavailable; details redacted")
             for n, revision in enumerate(target["e02_product_revisions"]):
                 product = root / f"product-authority-{n}"
                 checkout("english", valid_sha(revision), product, token)

@@ -118,3 +118,32 @@ and is never valid publication evidence. The real private `cloze-01` candidate
 is `HOLD` with no authentic QA run/rights clearance. The historical V2 lexical
 `promote` flow, appointment checks and `QUALITY_PARITY_NOT_VERIFIED` lock remain
 intact for backward compatibility and deny unauthorized publication.
+
+## FOUNDATION-44 multimodal preparation
+
+The existing whole-app Engine distinguishes specification preparation from asset
+verification. No producer runs at runtime or in CI.
+
+- `allocate_multimodal_targets(plan, authority=...)` projects conditional
+  consumer/source requirements from the Product-bound Foundation catalog and
+  rolling-cohort plan. It does not assign unreviewed senses, audio configurations
+  or exact unique asset counts.
+- `select_media_target` validates the shape of a caller-authority-checked
+  required/optional/not-applicable media selection. Optional image NONE produces
+  no generation demand; required NONE cannot fulfill the selected construct.
+- `prepare_media_specification` resolves exact canonical source revisions,
+  validates explicit production inputs and projects local edge-tts parameters
+  or static image specifications. Historical preparation records remain
+  structurally valid without becoming producer-ready. A material compatibility
+  key permits deduplication of preparation inputs; the exact use-binding digest
+  is separate. No checksums, asset IDs, rights or actual-output review are inferred.
+- `reconcile_media_targets` deduplicates compatible ready specifications across
+  distinct selected requirements, counts ordered audio units and visual origin
+  types, and reports missing specifications. Current asset counts require
+  independently verified inventory/evidence; the existing `verify_media` gate
+  remains fail-closed for missing/stale/withdrawn assets and denied rights.
+
+An explicit acoustic target is a verification requirement, not evidence of
+realization by edge-tts. Unsupported control is blocked. Actual semantic,
+acoustic, visual, rights, accessibility and answer-disclosure checks remain
+independent gates on exact assets and intended uses.

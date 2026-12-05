@@ -224,9 +224,9 @@ def _materialize_sources(brief, recipe_contract, kind, item_ref, shared_index):
         _require(modality in recipe_contract.source_modes and isinstance(content, dict)
                  and isinstance(source_ref, str) and source_ref.strip(), "SOURCE_MODALITY_MISMATCH")
         content_kinds = {"text": {"text", "segments", "transcript"},
-                         "structured_text": {"table", "chart_facts"},
-                         "audio": {"text", "transcript"},
-                         "image": {"scene", "table", "chart_facts"}}
+                         "structured_text": {"table", "chart_facts", "diagram_facts"},
+                         "audio": {"text", "transcript", "segments"},
+                         "image": {"scene", "table", "chart_facts", "diagram_facts"}}
         _require(content.get("kind") in content_kinds[modality], "SOURCE_CONSTRUCT_MISMATCH")
         modes.append(modality)
         provenance = {"sourceRef": source_ref}
@@ -528,3 +528,233 @@ def allocate_demand(pools, *, capacity_groups=None):
     return [{"pool": p["pool"], "targetFamilies": limits[p["pool"]],
              "reusedFamilyIds": sorted(assigned[p["pool"]]),
              "missingFamilies": limits[p["pool"]]-len(assigned[p["pool"]])} for p in pools]
+
+
+def allocate_multimodal_targets(plan, *, authority):
+    """Project conditional media *requirements*, not unique assets, from TASK 03.
+
+    The caller supplies independently resolved Product authority. No source
+    identity, acoustic realization, image classification or eligibility is
+    invented by this projection.
+    """
+    from .foundation_authority import index_foundation_authorities
+
+    _require(index_foundation_authorities((authority,)).get(authority.source_commit) is not None
+             and plan["sourceAuthority"]["productCommit"] == authority.source_commit,
+             "MULTIMODAL_AUTHORITY_UNVERIFIED")
+    pairs = {(r, b) for r, c in authority.recipes.items() for b in c.branches}
+    catalog = {(b["recipe"], b["branch"]): b for b in plan["recipeBranches"]}
+    _require(len(catalog) == len(plan["recipeBranches"]) and set(catalog) == pairs,
+             "MULTIMODAL_CATALOG_MISMATCH")
+    supported = {pair: {o for o, c in authority.objectives.items()
+                       if pair in c.supported - c.incompatible} for pair in pairs}
+
+    def modes_valid(pair, mode):
+        modes = mode.split("+")
+        recipe, branch = pair
+        if not set(modes) <= authority.recipes[recipe].source_modes:
+            return False
+        if recipe == "T1-40":
+            return len(modes) >= 2 and "text" in modes
+        if recipe == "K3-27":
+            return modes.count("text") == 1 and set(modes) <= {"text", "audio"}
+        if recipe == "N3-12" and branch == "matching_ordering":
+            return len(modes) >= 2 and set(modes) == {"audio"}
+        return len(modes) == 1 or (recipe in ("N3-11", "N3-12", "K3-31")
+                                   and all(m == "audio" for m in modes))
+
+    def modality(modes, medium):
+        has = [medium in mode.split("+") for mode in modes]
+        return ("REQUIRED" if has and all(has) else "OPTIONAL" if any(has)
+                else "NOT_APPLICABLE")
+
+    branches, path_modes = [], {}
+    for pair, row in sorted(catalog.items()):
+        _require(set(row["positiveObjectiveRefs"]) == supported[pair]
+                 and (row["disposition"] == "PRODUCT_AUTHORITY_BLOCKED") == (not supported[pair]),
+                 "MULTIMODAL_BRANCH_AUTHORITY_MISMATCH")
+        paths = []
+        for path in row["technicalPaths"]:
+            mode = path["sourceMode"]
+            _require(modes_valid(pair, mode), "MULTIMODAL_SOURCE_MODE_MISMATCH")
+            if path["technicalDisposition"].startswith("BLOCKED"):
+                _require(path["representativeObjective"] not in supported[pair],
+                         "MULTIMODAL_BLOCKED_PATH_MISMATCH")
+                continue
+            _require(path["representativeObjective"] in supported[pair]
+                     and path["technicalDisposition"] in (
+                         "text_activity: PASS; HOLD", "text_source_preparation: PASS; HOLD"),
+                     "MULTIMODAL_PATH_AUTHORITY_MISMATCH")
+            paths.append({"objective": path["representativeObjective"], "sourceMode": mode,
+                          "audio": "REQUIRED" if "audio" in mode.split("+") else "NOT_APPLICABLE",
+                          "image": "REQUIRED" if "image" in mode.split("+") else "NOT_APPLICABLE"})
+        _require(bool(paths) == bool(supported[pair]), "MULTIMODAL_PATH_MISSING")
+        modes = sorted({p["sourceMode"] for p in paths})
+        path_modes[pair] = set(modes)
+        recording = ("NOT_APPLICABLE" if not paths or pair[1] != "speech_response"
+                     else "OPTIONAL" if pair[0] == "K3-27" else "REQUIRED")
+        branches.append({"recipe": pair[0], "branch": pair[1], "blocked": not paths,
+                         "positiveObjectiveRefs": sorted(supported[pair]),
+                         "modalities": {"text": "REQUIRED" if paths else "NOT_APPLICABLE",
+                                        "audio": modality(modes, "audio"),
+                                        "image": modality(modes, "image")},
+                         "learnerRecording": recording, "paths": paths})
+
+    operations = {o["operationId"]: o for o in plan["operations"]}
+    _require(len(operations) == len(plan["operations"]), "MULTIMODAL_OPERATION_DUPLICATE")
+    knowledge = plan["knowledgeRequirements"]
+    types = {
+        "lexical": ("OPTIONAL", "OPTIONAL", "Reviewed form/pronunciation or sense-specific visual meaning; contextual anchor where needed."),
+        "collocation": ("OPTIONAL", "OPTIONAL", "Only a reviewed actual phrase or meaning-bearing situation, not a pattern template."),
+        "contextual": ("OPTIONAL", "OPTIONAL", "Use a reviewed situation or spoken example if it conveys the selected operation."),
+        "discourse": ("OPTIONAL", "OPTIONAL", "Use a reviewed passage/dialogue or meaningful relationship; audible/visual construct requires its actual stimulus."),
+        "grammatical": ("OPTIONAL", "OPTIONAL", "Use a concrete reviewed example or useful relationship illustration, not every abstract rule."),
+        "morphological": ("OPTIONAL", "OPTIONAL", "Select a real form or meaningful contrast; no synthetic pronunciation of a template."),
+        "numerical": ("OPTIONAL", "OPTIONAL", "Reviewed spoken values or factual graphics when meaningful; keep units and values exact."),
+        "orthographic": ("OPTIONAL", "NOT_APPLICABLE", "Only use audio for a separately justified sound/spelling operation; no image as spelling answer cue."),
+        "phonological": ("OPTIONAL", "NOT_APPLICABLE", "Actual audio REQUIRED for audible contrast, stress, prosody or model use; IPA alone is not acoustic evidence."),
+        "pragmatic": ("OPTIONAL", "OPTIONAL", "Reviewed situation, dialogue or contrast where the intended function remains identifiable."),
+        "semantic": ("OPTIONAL", "OPTIONAL", "Sense-specific illustration only if useful and reliable; abstract/nonvisual meanings may be NONE."),
+    }
+    _require({k["type"] for k in knowledge.values()} <= set(types), "MULTIMODAL_KNOWLEDGE_TYPE_UNKNOWN")
+    dimensions = ("byLevel", "byCompetency", "byRecipe", "byBranch", "bySourceMode", "byCohort")
+    amounts = ("exerciseFamilySlots", "textSourceBindingSlots", "requiredAudioSourceBindings",
+               "requiredImageSourceBindings", "familiesWithRequiredAudio", "familiesWithRequiredImage",
+               "learnerSpeechFamilySlots", "optionalReferenceAudioFamilySlots",
+               "audioAlternativeFamilySlots", "imageAlternativeFamilySlots")
+    sums = {d: {} for d in dimensions}
+    sums["all"] = dict.fromkeys(amounts, 0)
+    knowledge_groups = {d: {} for d in dimensions if d != "bySourceMode"}
+    operation_rows = []
+
+    def keys_for(op):
+        return (op["objective"].split("/")[0], authority.objectives[op["objective"]].competency,
+                op["recipe"], op["recipe"] + "/" + op["branch"], op["sourceMode"], op["cohort"])
+
+    for key, op in operations.items():
+        pair = (op["recipe"], op["branch"])
+        _require(pair in pairs and op["objective"] in supported[pair]
+                 and op["sourceMode"] in path_modes[pair] and modes_valid(pair, op["sourceMode"]),
+                 "MULTIMODAL_OPERATION_AUTHORITY_MISMATCH")
+        refs = {u["knowledgeRef"] for u in op["knowledgeUses"]}
+        _require(bool(refs) and refs <= set(knowledge), "MULTIMODAL_KNOWLEDGE_TARGET_MISMATCH")
+        for dimension, value in zip(dimensions, keys_for(op), strict=True):
+            if dimension in knowledge_groups:
+                knowledge_groups[dimension].setdefault(value, set()).update(refs)
+
+    for pair, row in catalog.items():
+        _require(set(row["selectedOperationIds"]) == {k for k, o in operations.items()
+                 if (o["recipe"], o["branch"]) == pair}, "MULTIMODAL_OPERATION_INDEX_MISMATCH")
+    seen_pools = set()
+    for pool in plan["pools"]:
+        _require(pool["pool"] not in seen_pools and pool["operationId"] in operations,
+                 "MULTIMODAL_POOL_MISMATCH")
+        seen_pools.add(pool["pool"])
+        op = operations[pool["operationId"]]
+        pair = (op["recipe"], op["branch"])
+        modes = op["sourceMode"].split("+")
+        n = pool["targetWithReserve"]
+        _require(type(n) is int and n >= 0, "MULTIMODAL_POOL_QUANTITY_INVALID")
+        # Optional alternative is a possible *replacement* path, not additional
+        # demand. Only count alternatives represented at the same objective.
+        alternatives = {p["sourceMode"] for b in branches
+                        if (b["recipe"], b["branch"]) == pair for p in b["paths"]
+                        if p["objective"] == op["objective"]}
+        metrics = dict(zip(amounts, (
+            n, n * sum(m in ("text", "structured_text") for m in modes),
+            n * modes.count("audio"), n * modes.count("image"),
+            n if "audio" in modes else 0, n if "image" in modes else 0,
+            n if pair[1] == "speech_response" else 0,
+            n if pair[0] == "K3-27" and "audio" not in modes else 0,
+            n if "audio" not in modes and pair[0] != "K3-27" and
+                 any("audio" in m.split("+") for m in alternatives) else 0,
+            n if "image" not in modes and any("image" in m.split("+") for m in alternatives) else 0,
+        ), strict=True))
+        operation_rows.append({"pool": pool["pool"], "operationId": op["operationId"],
+                               "sourceMode": op["sourceMode"], **metrics})
+        for k, v in metrics.items():
+            sums["all"][k] += v
+        for dimension, value in zip(dimensions, keys_for(op), strict=True):
+            target = sums[dimension].setdefault(value, dict.fromkeys(amounts, 0))
+            for k, v in metrics.items():
+                target[k] += v
+    _require(sums["all"]["exerciseFamilySlots"] == plan["quantities"]["all"]["targetWithReserve"],
+             "MULTIMODAL_DEMAND_TOTAL_MISMATCH")
+
+    def summarize(refs):
+        records = set()
+        for ref in refs:
+            bound = knowledge[ref]["draftBindings"]
+            for record in ([r for group in bound.values() for r in group]
+                           if isinstance(bound, dict) else bound):
+                records.add((record["id"], record["revision"]))
+        return {"distinctRequirements": len(refs), "byType": dict(sorted(
+                    Counter(knowledge[k]["type"] for k in refs).items())),
+                "knownDraftRecordRevisions": len(records),
+                "canonicalRecordTarget": None,
+                "lexicalSensePlanningCandidates": sum(knowledge[k]["type"] == "lexical" for k in refs),
+                "lexicalFormPlanningCandidates": sum(len(set(knowledge[k].get("requiredForms", ())))
+                                                     for k in refs if knowledge[k]["type"] == "lexical"),
+                "imageClassificationCounts": {"DIRECT": None, "CONTEXTUAL": None, "NONE": None}}
+
+    cohort_refs = {c["cohort"]: set(c["knowledgeRefs"]) for c in plan["cohorts"]}
+    _require(set(cohort_refs) == set(knowledge_groups["byCohort"])
+             and all(refs == knowledge_groups["byCohort"][c] for c, refs in cohort_refs.items()),
+             "MULTIMODAL_COHORT_KNOWLEDGE_MISMATCH")
+    first = plan["firstCohort"]
+    _require(set(first["knowledgeRefs"]) == cohort_refs["01"], "MULTIMODAL_FIRST_COHORT_MISMATCH")
+    pools = {p["pool"]: p for p in plan["pools"]}
+    return {
+        "status": "CONDITIONAL_REQUIREMENT_PROJECTION_NOT_PRODUCTION_ORDER",
+        "productCommit": authority.source_commit, "branches": branches,
+        "quantities": sums, "poolRequirements": operation_rows,
+        "knowledge": {"all": summarize(set(knowledge)), **{
+            d: {key: summarize(refs) for key, refs in sorted(groups.items())}
+            for d, groups in knowledge_groups.items()},
+            "selectionRules": {k: {"text": "REQUIRED", "audio": a, "image": i, "selection": rule}
+                               for k, (a, i, rule) in types.items()}},
+        "learningContent": {
+            "types": {
+                "example": {"text": "REQUIRED", "audio": "OPTIONAL", "image": "OPTIONAL"},
+                "passage": {"text": "REQUIRED", "audio": "OPTIONAL", "image": "OPTIONAL"},
+                "dialogue": {"text": "REQUIRED", "audio": "OPTIONAL", "image": "OPTIONAL"},
+                "explanation": {"text": "REQUIRED", "audio": "OPTIONAL", "image": "OPTIONAL"},
+                "scenario": {"text": "REQUIRED", "audio": "OPTIONAL", "image": "OPTIONAL"},
+                "structured_facts": {"text": "REQUIRED", "audio": "OPTIONAL", "image": "OPTIONAL"}},
+            "selection": "Select actual source type and identity before authoring. Required media derives from selected consumer construct; optional enrichment must not disclose an assessed answer. Shared sources count once by compatible specification, not once per exercise.",
+            "uniqueSourceTargets": None,
+            "byTypeTargets": None},
+        "imageSelection": {"DIRECT": "Clear direct depiction of exact intended sense or facts.",
+                           "CONTEXTUAL": "Reviewed context/example and explicit semantic anchor required.",
+                           "NONE": "No reliable/useful visual representation; no generation request.",
+                           "origin": "AI pre-generated unless reviewed exact factual data graphic qualifies for deterministic static PNG/SVG."},
+        "assetDemand": {"uniqueProductionSpecifications": None, "uniqueAudioSpecifications": None,
+                        "uniqueImageSpecifications": None, "uniqueAudioUtterances": None,
+                        "minimumAudioUtteranceBindingSlotsBeforeReuse": sums["all"]["requiredAudioSourceBindings"],
+                        "aiImageTargets": None, "deterministicImageTargets": None,
+                        "eligibleReusableAssets": None, "creditedEligibleAssets": 0,
+                        "missingSpecifications": None, "missingAssets": None,
+                        "countBoundary": "Source binding slots are conditional consumer demands. Audio turns, pronunciation and compatible source membership, image classification and asset evidence must be resolved before unique counts. No asset count inferred from preparation families."},
+        "firstCohort": {"knowledge": summarize(cohort_refs["01"]),
+                        "knowledgeMediaSelectionTargets": [
+                            {"knowledgeRef": key, "knowledgeType": knowledge[key]["type"],
+                             "audio": ("OPTIONAL" if knowledge[key]["type"] == "lexical"
+                                       else "NOT_APPLICABLE"),
+                             "audioFormCandidates": knowledge[key].get("requiredForms", []),
+                             "image": ("OPTIONAL" if knowledge[key]["type"] == "lexical"
+                                       else "NOT_APPLICABLE"),
+                             "imageClassification": "UNRESOLVED" if knowledge[key]["type"] == "lexical" else "NONE",
+                             "useBoundary": "Separate learning support only; never a pre-answer cue."}
+                            for key in sorted(cohort_refs["01"])],
+                        "briefs": [{"briefId": b["briefId"],
+                                    "operationId": pools[b["pool"]]["operationId"],
+                                    "sourceMode": operations[pools[b["pool"]]["operationId"]]["sourceMode"],
+                                    "learningContentType": ("contextual_recall_cue" if operations[pools[b["pool"]]["operationId"]]["recipe"] == "N1-01" else "factual_reading_source"),
+                                    "requiredAudio": "audio" in operations[pools[b["pool"]]["operationId"]]["sourceMode"].split("+"),
+                                    "requiredImage": "image" in operations[pools[b["pool"]]["operationId"]]["sourceMode"].split("+")}
+                                   for b in first["briefs"]],
+                        "learningContentBindingSlotsByType": dict(sorted(Counter(
+                            "contextual_recall_cue" if operations[pools[b["pool"]]["operationId"]]["recipe"] == "N1-01" else "factual_reading_source"
+                            for b in first["briefs"]).items())),
+                        "enrichmentRule": "Resolve exact reviewed forms/senses; select useful separate audio/image knowledge uses without exposing recall keys. No additional exercise media demand or cohort authorization."},
+    }

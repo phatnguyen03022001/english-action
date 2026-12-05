@@ -263,8 +263,9 @@ def check_audio_source(record, content, state) -> None:
         expected = [(t["speakerKey"], _speech_text(t["text"])) for t in content["turns"]]
         if actual != expected:
             state.add("MEDIA_SOURCE_MISMATCH", record, "sourceBinding")
-    elif kind == "text":
-        if _speech_text(content["text"]) != " ".join(text for _, text in actual):
+    elif kind == "text" or (kind == "segments" and "production" in record):
+        source_text = content["text"] if kind == "text" else " ".join(s["text"] for s in content["segments"])
+        if _speech_text(source_text) != " ".join(text for _, text in actual):
             state.add("MEDIA_SOURCE_MISMATCH", record, "sourceBinding")
         elif len({speaker for speaker, _ in actual}) != 1:
             # Unstructured source text cannot establish multiple speaker assignments.
@@ -302,11 +303,86 @@ def _audio_check(record, state) -> None:
             state.add("MEDIA_PAUSE_INVALID", record, "pauses")
 
 
+    if "production" in record:
+        from .multi_speaker import _LOCALE, _VOICE
+        production = record["production"]
+        for speaker in record["speakers"]:
+            if (not _LOCALE.fullmatch(speaker["locale"]) or not _VOICE.fullmatch(speaker["voice"])
+                    or not speaker["voice"].startswith(speaker["locale"] + "-")
+                    or not speaker.get("accent")):
+                state.add("MEDIA_SPEAKER_CONFIGURATION_INVALID", record, "speakers")
+        if any(t.get("synthesisText") != t["text"] for t in turns):
+            state.add("MEDIA_SYNTHESIS_TEXT_MISMATCH", record, "turns")
+        if ((record.get("pronunciation") or record.get("sourceCriticalCues"))
+                and production["acousticRequirement"] == "none"):
+            state.add("MEDIA_ACOUSTIC_EVIDENCE_REQUIRED", record, "production/acousticRequirement")
+        if production["acousticRequirement"] == "unsupported_control":
+            state.add("MEDIA_ACOUSTIC_CONTROL_UNSUPPORTED", record, "production/acousticRequirement",
+                      blocked=True)
+        if set(speakers) != used:
+            state.add("MEDIA_UNUSED_SPEAKER", record, "speakers")
+        pause_map = {}
+        for pause in record.get("pauses", ()):
+            position = pause["afterTurn"]
+            if position in pause_map:
+                state.add("MEDIA_PAUSE_DUPLICATE", record, "pauses")
+            pause_map[position] = pause["milliseconds"]
+        if any(t["position"] in pause_map and "pauseAfterMs" in t
+               and t["pauseAfterMs"] != pause_map[t["position"]] for t in turns):
+            state.add("MEDIA_PAUSE_CONFLICT", record, "pauses")
+        if production["method"] == "single_utterance" and (
+                len(turns) != 1 or len(speakers) != 1 or
+                any(t.get("pauseAfterMs", 0) for t in turns) or any(pause_map.values())):
+            state.add("MEDIA_SINGLE_UTTERANCE_UNSUPPORTED", record, "production/method", blocked=True)
+        if production["method"] == "multi_speaker_dialogue" and len(used) < 2:
+            state.add("MEDIA_DIALOGUE_SPEAKERS_REQUIRED", record, "production/method", blocked=True)
+        if production["method"] == "multi_speaker_dialogue":
+            try:
+                audio_producer_inputs(record)
+            except (ValueError, KeyError):
+                state.add("MEDIA_DIALOGUE_CONFIGURATION_UNSUPPORTED", record, "production", blocked=True)
+
+
+def audio_producer_inputs(record):
+    """Project exact local edge-tts inputs without invoking synthesis."""
+    from .multi_speaker import _validate
+    production = record["production"]
+    settings = production["settings"]
+    speakers = {s["key"]: {"voice": s["voice"], "locale": s["locale"]}
+                for s in record["speakers"]}
+    pauses = {p["afterTurn"]: p["milliseconds"] for p in record.get("pauses", ())}
+    turns = sorted(record["turns"], key=lambda t: t["position"])
+    if production["method"] == "single_utterance":
+        if len(turns) != 1 or len(speakers) != 1:
+            raise ValueError("MEDIA_SINGLE_UTTERANCE_UNSUPPORTED")
+        return {"method": "local_edge_tts_authoring_only", "outputFormat": "mp3",
+                "text": turns[0]["synthesisText"], **speakers[turns[0]["speakerKey"]],
+                "settings": settings}
+    binding = record["sourceBinding"]
+    ref = binding.get("ref", binding.get("itemRef"))
+    refs = [ref] + ([binding["entryRef"]] if "entryRef" in binding else [])
+    utterances = [{"id": "turn-" + str(t["position"]), "order": t["position"],
+                   "speaker": t["speakerKey"], "text": t["synthesisText"],
+                   "pauseMs": t.get("pauseAfterMs", pauses.get(t["position"], 0))} for t in turns]
+    spec = {"source": {"sourceRef": record["provenance"]["sourceRef"],
+                       "sourceRevision": ref["revision"], "contentRevision": ref["revision"],
+                       "objective": record["intendedUse"], "construct": production["semanticContext"],
+                       "dependencies": [r["id"] + "@" + str(r["revision"]) for r in refs],
+                       "transcript": " ".join(t["text"] for t in utterances)},
+            "speakers": speakers, "utterances": utterances, "settings": settings}
+    try:
+        _validate(spec)
+    except ValueError as exc:
+        raise ValueError("MEDIA_DIALOGUE_CONFIGURATION_UNSUPPORTED:" + str(exc)) from exc
+    return {"method": "local_edge_tts_authoring_only", "outputFormat": "wav_pcm_s16le_24000_mono",
+            "dialogue": spec}
+
+
 def core_structured_contents(record):
     """Yield only structured Core payloads, never unrelated canonical facts."""
     if record["kind"] == "stimulus":
         content = record.get("content")
-        if isinstance(content, dict) and content.get("kind") in ("chart_facts", "table"):
+        if isinstance(content, dict) and content.get("kind") in ("chart_facts", "table", "diagram_facts"):
             yield content, "content"
     elif record["kind"] in ("foundation_item", "exam_item"):
         sources = record.get("sources")
@@ -314,7 +390,7 @@ def core_structured_contents(record):
             for n, source in enumerate(sources):
                 if isinstance(source, dict) and source.get("binding") == "embedded":
                     content = source.get("content")
-                    if isinstance(content, dict) and content.get("kind") in ("chart_facts", "table"):
+                    if isinstance(content, dict) and content.get("kind") in ("chart_facts", "table", "diagram_facts"):
                         yield content, f"sources/{n}/content"
 
 
@@ -326,6 +402,13 @@ def _structured_check(record, state, facts, path) -> None:
         for n, series in enumerate(facts["series"]):
             if len(series["values"]) != count:
                 state.add(code, record, f"{path}/series/{n}/values")
+    elif facts["kind"] == "diagram_facts":
+        keys = [node["key"] for node in facts["nodes"]]
+        edges = [(e["fromKey"], e["toKey"], e["label"]) for e in facts["edges"]]
+        if len(set(keys)) != len(keys) or len(set(edges)) != len(edges):
+            state.add("STRUCTURED_DIAGRAM_DUPLICATE", record, path)
+        if any(a not in keys or b not in keys for a,b,_ in edges):
+            state.add("STRUCTURED_DIAGRAM_ENDPOINT_MISSING", record, path)
     elif facts["kind"] == "table":
         columns = set()
         for n, column in enumerate(facts["columns"]):
@@ -355,7 +438,7 @@ def _image_check(record, state) -> None:
     # Free-text scene relations cannot establish the reviewed data-graphic
     # exception. Enforce the source boundary even with older consumer schemas.
     if (record.get("renderingOrigin") == "deterministic_static_png_svg"
-            and facts["kind"] not in ("chart_facts", "table")):
+            and facts["kind"] not in ("chart_facts", "table", "diagram_facts")):
         state.add("MEDIA_DETERMINISTIC_SOURCE_REQUIRES_CHART_OR_TABLE_FACTS",
                   record, "sourceFacts/kind")
     objects = {obj["key"] for obj in record["requiredObjects"]}
@@ -377,6 +460,59 @@ def _image_check(record, state) -> None:
             if scale["axis"] == "y" and any(
                     v < scale["minimum"] or v > scale["maximum"] for v in values):
                 state.add("MEDIA_CHART_SCALE", record, "scaleConstraints")
+
+
+    if "production" in record:
+        production = record["production"]
+        if facts["kind"] == "scene":
+            expected = set(facts["objects"])
+            if objects != expected or len(expected) != len(facts["objects"]):
+                state.add("MEDIA_SCENE_OBJECT_MISMATCH", record, "requiredObjects")
+            source_relations = [(r["subject"], r["relation"], r["object"])
+                                for r in facts.get("relations", ())]
+            declared = [(r["fromKey"], r["relation"], r["toKey"])
+                        for r in record.get("spatialRelations", ())]
+            if set(source_relations) != set(declared) or len(set(declared)) != len(declared):
+                state.add("MEDIA_SCENE_RELATION_MISMATCH", record, "spatialRelations")
+            if (record["sourceBinding"]["binding"] != "knowledge"
+                    and production["classification"] == "CONTEXTUAL"
+                    and production.get("semanticAnchor") != facts["description"]):
+                state.add("MEDIA_SEMANTIC_ANCHOR_MISMATCH", record, "production/semanticAnchor")
+        if facts["kind"] == "diagram_facts":
+            if objects != {node["key"] for node in facts["nodes"]}:
+                state.add("MEDIA_DIAGRAM_NODE_MISMATCH", record, "requiredObjects")
+            expected = {(e["fromKey"], e["toKey"], e["label"]) for e in facts["edges"]}
+            actual = [(e["fromKey"], e["toKey"], e["relation"])
+                      for e in record.get("spatialRelations", ())]
+            if set(actual) != expected or len(set(actual)) != len(actual):
+                state.add("MEDIA_DIAGRAM_EDGE_MISMATCH", record, "spatialRelations")
+        if len(known_labels) != len(record.get("labels", ())):
+            state.add("MEDIA_LABEL_DUPLICATE", record, "labels")
+        if "factBindings" in production:
+            from .contracts import value_at, MISSING
+            bound = {}
+            for binding in production["factBindings"]:
+                key, path = binding["key"], binding["path"]
+                value = value_at(facts, path)
+                if key in bound or key not in objects | known_labels or value is MISSING:
+                    state.add("MEDIA_VISUAL_FACT_BINDING_INVALID", record, "production/factBindings")
+                else:
+                    bound[key] = value
+            if not objects | known_labels <= set(bound):
+                state.add("MEDIA_VISUAL_FACT_BINDING_INCOMPLETE", record, "production/factBindings")
+            for label in record.get("labels", ()):
+                value = bound.get(label["key"], MISSING)
+                if not isinstance(value, (str, int, float)) or str(value) != label["text"]:
+                    state.add("MEDIA_VISUAL_LABEL_FACT_MISMATCH", record, "labels")
+            if facts["kind"] == "diagram_facts":
+                for node in facts["nodes"]:
+                    if bound.get(node["key"]) != node["label"]:
+                        state.add("MEDIA_DIAGRAM_LABEL_MISMATCH", record, "production/factBindings")
+            for region in record.get("answerRegions", ()):
+                value = bound.get(region["key"], MISSING)
+                if (not isinstance(value, (str, int, float))
+                        or str(value) != region["expectedValue"]):
+                    state.add("MEDIA_VISUAL_ANSWER_FACT_MISMATCH", record, "answerRegions")
 
 
 def _lifecycle_check(record, state) -> None:

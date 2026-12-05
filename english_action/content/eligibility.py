@@ -420,9 +420,9 @@ def _foundation_qa_findings(item, packet, evaluation, blind):
         return False
     structured = [source["content"] for source in core["sources"]
                   if source.get("binding") == "embedded"
-                  and source["content"].get("kind") in ("table", "chart_facts")]
+                  and source["content"].get("kind") in ("table", "chart_facts", "diagram_facts")]
     structured.extend(source["content"] for source in shared
-                      if source["content"].get("kind") in ("table", "chart_facts"))
+                      if source["content"].get("kind") in ("table", "chart_facts", "diagram_facts"))
     if structured and not finding(checks.get("sourceInterpretation"), structured):
         return False
     kind = answer["kind"]
@@ -582,9 +582,9 @@ def prepare_foundation_text_review(snapshot, *, verify_snapshot):
             else:
                 raise ValueError("FACTORY_SOURCE_BINDING_INVALID")
             allowed = {"text": {"text", "segments", "transcript"},
-                       "structured_text": {"table", "chart_facts"},
-                       "audio": {"text", "transcript"},
-                       "image": {"scene", "table", "chart_facts"}}
+                       "structured_text": {"table", "chart_facts", "diagram_facts"},
+                       "audio": {"text", "transcript", "segments"},
+                       "image": {"scene", "table", "chart_facts", "diagram_facts"}}
             if content["kind"] not in allowed.get(mode, ()):
                 raise ValueError("FACTORY_SOURCE_CONSTRUCT_INVALID")
             if mode in ("audio", "image"):
@@ -606,7 +606,7 @@ def prepare_foundation_text_review(snapshot, *, verify_snapshot):
           or draft.get("contractVersion") != "foundation-text/v2"
           or not core["sources"]
           or (modes is None and any(source.get("binding") != "embedded" or
-                 source["content"].get("kind") not in ("text","segments","transcript","table","chart_facts")
+                 source["content"].get("kind") not in ("text","segments","transcript","table","chart_facts","diagram_facts")
                  for source in core["sources"]))):
         raise ValueError("FACTORY_QUALIFICATION_SCOPE_INVALID")
     if (branch == "speech_response" and scope != "text_source_preparation"):

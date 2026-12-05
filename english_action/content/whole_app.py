@@ -56,6 +56,7 @@ class WholeAppSchemas:
 
     def __init__(self, root: str | Path) -> None:
         root_path = Path(root).resolve(strict=True)
+        self.root_path = root_path
         definitions: dict[str, dict] = {}
         for area, (folder, filename, identifier) in SCHEMAS.items():
             path = root_path / folder / filename
@@ -412,12 +413,15 @@ class _Validation:
                 check_audio_source(record, source["content"], self)
         elif kind == "image_source":
             source = self.resolve_media_source(record)
-            if source is not None and record["sourceFacts"] != source["content"]:
+            if (source is not None and record["sourceBinding"]["binding"] != "knowledge"
+                    and record["sourceFacts"] != source["content"]):
                 self.add("MEDIA_SOURCE_MISMATCH", record, "sourceBinding")
 
     def resolve_media_source(self, record: dict) -> dict | None:
         """Resolve exact source facts and provenance, not just a binding declaration."""
         binding = record["sourceBinding"]
+        if binding["binding"] == "knowledge":
+            return self.resolve_knowledge_media(record)
         shared = binding["binding"] == "shared"
         field = "ref" if shared else "itemRef"
         reference = binding[field]
@@ -436,6 +440,12 @@ class _Validation:
         owner = self.link(record, reference, f"sourceBinding/{field}")
         if owner is None:
             return None
+        if "production" in record:
+            for n, dependency in enumerate(owner.get("dependencies", ())):
+                if dependency.get("scope") != "canonical":
+                    self.add("MEDIA_DEPENDENCY_UNVERIFIED", record, "sourceBinding/dependencies", blocked=True)
+                else:
+                    self.link(record, dependency, f"sourceBinding/dependencies/{n}")
         if shared:
             source = owner
         else:
@@ -452,6 +462,68 @@ class _Validation:
             self.add("MEDIA_SOURCE_UNVERIFIED", record, "sourceBinding", blocked=True)
             return None
         return source
+
+    def resolve_knowledge_media(self, record: dict) -> dict | None:
+        """Resolve exact V2 form/sense/example and owning lexical entry revisions."""
+        from .contracts import SchemaDirectory
+        binding = record["sourceBinding"]
+        source = self.link(record, binding["ref"], "sourceBinding/ref")
+        entry = self.link(record, binding["entryRef"], "sourceBinding/entryRef")
+        if source is None or entry is None:
+            return None
+        try:
+            if not hasattr(self, "lexical_schemas"):
+                self.lexical_schemas = SchemaDirectory(self.schemas.root_path)
+            valid = not self.lexical_schemas.validate([source, entry])
+        except (ValueError, OSError, KeyError):
+            valid = False
+        if not valid:
+            self.add("MEDIA_KNOWLEDGE_SOURCE_UNVERIFIED", record, "sourceBinding", blocked=True)
+            return None
+        if (source["entryId"] != entry["_id"]
+                or source["lifecycleStatus"] != "active" or entry["lifecycleStatus"] != "active"):
+            self.add("MEDIA_KNOWLEDGE_SOURCE_MISMATCH", record, "sourceBinding")
+            return None
+        index = binding.get("exampleIndex")
+        example = None
+        if index is not None:
+            examples = source.get("examples", ())
+            if not 0 <= index < len(examples):
+                self.add("MEDIA_KNOWLEDGE_EXAMPLE_MISSING", record, "sourceBinding/exampleIndex")
+                return None
+            example = examples[index]
+        if record["kind"] == "audio_source":
+            if binding["ref"]["targetKind"] == "frm":
+                text = source["form"]
+                pronunciation = {"text": text, "expectedPronunciation": source.get("ipa")}
+                if "stress" in source:
+                    pronunciation["stressPattern"] = source["stress"]
+                if not source.get("ipa") or not source.get("pronunciationVariety"):
+                    self.add("MEDIA_PRONUNCIATION_UNVERIFIED", record, "sourceBinding", blocked=True)
+                elif (record.get("pronunciation") != [pronunciation]
+                      or any(s.get("accent") != source["pronunciationVariety"] for s in record["speakers"])):
+                    self.add("MEDIA_PRONUNCIATION_MISMATCH", record, "pronunciation")
+            elif example is not None:
+                text = example["english"]
+            else:
+                self.add("MEDIA_KNOWLEDGE_EXAMPLE_REQUIRED", record, "sourceBinding")
+                return None
+            if any(s["locale"].split("-")[0] != entry["language"].split("-")[0]
+                   for s in record["speakers"]):
+                self.add("MEDIA_LANGUAGE_MISMATCH", record, "speakers")
+            return {"content": {"kind": "text", "text": text}}
+        # A lexical sense is not itself a set of visible facts. Bind its exact
+        # meaning and, for contextual use, the selected revision-bound example;
+        # visual semantic fidelity remains an independent actual-output gate.
+        production = record["production"]
+        if (production["semanticTarget"] != source["definition"]
+                or record["sourceFacts"]["kind"] != "scene"
+                or record["renderingOrigin"] != "ai_pre_generated"):
+            self.add("MEDIA_SENSE_TARGET_MISMATCH", record, "production")
+        if production["classification"] == "CONTEXTUAL" and (
+                example is None or production.get("semanticAnchor") != example["english"]):
+            self.add("MEDIA_SEMANTIC_ANCHOR_MISMATCH", record, "production/semanticAnchor")
+        return None
 
     def exam_edge(self, owner: dict, target: dict) -> None:
         """Register an exact non-ID Exam dependency without inventing persisted IDs."""
@@ -958,3 +1030,216 @@ def validate_whole_app(records: list[dict], *, schemas: WholeAppSchemas,
     return {"status": state.status, "diagnostics": diagnostics,
             "affected": sorted(state.affected), "publicationEligible": False,
             "truncated": state.dropped > 0}
+
+
+def prepare_media_specification(record: dict, *, schemas: WholeAppSchemas,
+                                canonical_records: tuple[dict, ...] = ()) -> dict:
+    """Validate preparation inputs, not generated assets or genuine content quality.
+
+    Canonical inputs have the same independently verified exact-revision trust
+    boundary as validate_whole_app. Historical DATA-04 records remain valid but
+    are not implicitly upgraded to producer-ready specifications.
+    """
+    from copy import deepcopy
+    from .spawn import _hash
+    from .whole_app_semantics import audio_producer_inputs
+
+    result = {"schemaValidity": "FAIL", "sourceAndSemanticValidity": "NOT_VERIFIED",
+              "specificationReadiness": "BLOCKED", "compatibilityKey": None,
+              "useBindingDigest": None, "producerInputs": None,
+              "acousticEvidence": "NOT_VERIFIED", "assetQuality": "NOT_VERIFIED",
+              "contentEligibility": "HOLD", "publicationEligible": False,
+              "diagnostics": []}
+    if not isinstance(record, dict) or record.get("kind") not in ("audio_source", "image_source"):
+        result["diagnostics"] = ["MEDIA_SPECIFICATION_INVALID"]
+        return result
+    try:
+        if schemas.errors(record):
+            result["diagnostics"] = ["MEDIA_SCHEMA_INVALID"]
+            return result
+    except (KeyError, ValueError):
+        result["diagnostics"] = ["MEDIA_SCHEMA_INVALID"]
+        return result
+    result["schemaValidity"] = "PASS"
+    validation = validate_whole_app([record], schemas=schemas, canonical_records=canonical_records)
+    result["sourceAndSemanticValidity"] = validation["status"]
+    result["diagnostics"] = [d["code"] for d in validation["diagnostics"]]
+    if validation["status"] != "PASS":
+        return result
+    if "production" not in record:
+        result["diagnostics"] = ["MEDIA_EXPLICIT_PRODUCTION_INPUTS_REQUIRED"]
+        return result
+    production = record["production"]
+    binding = record["sourceBinding"]
+    semantic_identity = None
+    if binding["binding"] == "knowledge":
+        index = {_key(r): r for r in canonical_records}
+        ref = binding["ref"]
+        entry_ref = binding["entryRef"]
+        source = index[(ref["targetKind"], ref["id"], ref["revision"])]
+        entry = index[(entry_ref["targetKind"], entry_ref["id"], entry_ref["revision"])]
+        # Material source identity and facts, not mutable metadata or revision
+        # numbers; exact use still binds the full immutable references below.
+        semantic_identity = {"entry": {k: entry[k] for k in
+                             ("_id", "lemma", "language", "pos", "entryKind",
+                              "multiwordKind", "homographNumber") if k in entry},
+                             "source": {k: source[k] for k in
+                             ("_id", "form", "ipa", "stress", "locale", "pronunciationVariety",
+                              "definition", "register", "usageRestrictions") if k in source}}
+        if "exampleIndex" in binding:
+            example = source["examples"][binding["exampleIndex"]]
+            semantic_identity["example"] = {"locator": binding["exampleIndex"],
+                                            **{k: example[k] for k in ("english", "vi", "register", "variety")
+                                               if k in example}}
+    if record["kind"] == "audio_source":
+        try:
+            inputs = audio_producer_inputs(record)
+        except ValueError as exc:
+            result["diagnostics"] = [str(exc)]
+            return result
+        speakers = {s["key"]: {k: s[k] for k in ("voice", "locale", "accent")}
+                    for s in record["speakers"]}
+        pauses = {p["afterTurn"]: p["milliseconds"] for p in record.get("pauses", ())}
+        material = {"method": production["method"], "settings": production["settings"],
+                    "semanticContext": production["semanticContext"],
+                    "acousticRequirement": production["acousticRequirement"],
+                    "utterances": [{"synthesisText": t["synthesisText"],
+                                    "speaker": speakers[t["speakerKey"]],
+                                    "pauseMs": t.get("pauseAfterMs", pauses.get(t["position"], 0))}
+                                   for t in sorted(record["turns"], key=lambda t: t["position"])],
+                    "pronunciation": record.get("pronunciation", []),
+                    "sourceCriticalCues": record.get("sourceCriticalCues", []),
+                    "turnCues": [t.get("requiredCue") for t in sorted(record["turns"],
+                                                                  key=lambda t: t["position"])]}
+        result["acousticEvidence"] = ("REQUIRED_UNVERIFIED"
+                                      if production["acousticRequirement"] == "actual_output_verification"
+                                      else "NOT_APPLICABLE")
+    else:
+        material = {k: v for k, v in record.items() if k not in
+                    {"sourceBinding", "provenance", "intendedUse", "assetState"}}
+        inputs = material
+        result["acousticEvidence"] = "NOT_APPLICABLE"
+    result.update(specificationReadiness="READY",
+                  compatibilityKey=_hash({"kind": record["kind"], "semanticIdentity": semantic_identity,
+                                          "material": material}),
+                  useBindingDigest=_hash(record), producerInputs=deepcopy(inputs))
+    return result
+
+
+def select_media_target(target: dict) -> dict:
+    """Project a caller-authority-checked planning requirement, not an asset.
+
+    Consumer is an exact revision-bound locator or conditional planning key.
+    The digest is a demand identity, not a new canonical lexical identifier.
+    Required-use blocking applies until actual output and use evidence exist.
+    """
+    from .spawn import _hash
+
+    result = {"targetValidity": "BLOCKED", "requirementKey": None,
+              "generationDemand": False, "requiredUseBlocked": True,
+              "specificationReadiness": "MISSING", "assetQuality": "NOT_VERIFIED",
+              "publicationEligible": False}
+    if not isinstance(target, dict):
+        return result
+    modality, requirement, selected = (target.get(k) for k in ("modality", "requirement", "selected"))
+    if (modality not in ("audio", "image")
+            or requirement not in ("REQUIRED", "OPTIONAL", "NOT_APPLICABLE")
+            or type(selected) is not bool
+            or any(not isinstance(target.get(k), str) or not target[k].strip()
+                   for k in ("consumer", "slot"))):
+        return result
+    result["requirementKey"] = _hash({k: target[k] for k in ("consumer", "slot", "modality")})
+    required = requirement == "REQUIRED"
+    result["requiredUseBlocked"] = required
+    if (requirement == "NOT_APPLICABLE" and selected) or (required and not selected):
+        return result
+    if not selected:
+        result.update(targetValidity="PASS", specificationReadiness="NOT_APPLICABLE")
+        return result
+    if modality == "image":
+        classification = target.get("classification")
+        if classification == "NONE":
+            if not required:
+                result.update(targetValidity="PASS", specificationReadiness="NOT_APPLICABLE")
+            return result
+        if classification not in ("DIRECT", "CONTEXTUAL"):
+            return result
+        fields = ("semanticTarget", "semanticAnchor") if classification == "CONTEXTUAL" else ("semanticTarget",)
+        if any(not isinstance(target.get(k), str) or not target[k].strip() for k in fields):
+            return result
+    result.update(targetValidity="PASS", generationDemand=True)
+    return result
+
+
+def reconcile_media_targets(target_specs, *, schemas: WholeAppSchemas,
+                            canonical_records: tuple[dict, ...] = ()) -> dict:
+    """Count selected, authority-checked requirements and compatible ready specs.
+
+    The caller supplies exact current source records and authority-checked uses.
+    Missing assets/rights/actual-output review are deliberately not inferred from
+    these inputs. Existing asset-verification and eligibility gates own those.
+    """
+    from collections import Counter
+    from .spawn import _hash
+
+    counts = Counter({"requirementBindings": 0, "generationRequirementBindings": 0,
+                      "missingSpecifications": 0, "blockedTargets": 0,
+                      "requiredUseBlocked": 0})
+    classifications = Counter(dict.fromkeys(("DIRECT", "CONTEXTUAL", "NONE"), 0))
+    unique, seen, requirements = {}, set(), []
+    for target, specification in target_specs:
+        row = select_media_target(target)
+        key = row["requirementKey"]
+        if key is None or key in seen:
+            raise ValueError("MEDIA_REQUIREMENT_IDENTITY_INVALID")
+        seen.add(key)
+        counts["requirementBindings"] += 1
+        row["requirement"] = target["requirement"]
+        row["modality"] = target["modality"]
+        row["compatibilityKey"] = None
+        row["useBindingDigest"] = None
+        if row["targetValidity"] == "PASS" and target["modality"] == "image" and target["selected"]:
+            classifications[target["classification"]] += 1
+        if not row["generationDemand"] and specification is not None:
+            row.update(targetValidity="BLOCKED", specificationReadiness="BLOCKED")
+        if row["targetValidity"] == "BLOCKED":
+            counts["blockedTargets"] += 1
+        if row["generationDemand"]:
+            counts["generationRequirementBindings"] += 1
+            bound = (isinstance(specification, dict)
+                     and specification.get("kind") == target["modality"] + "_source"
+                     and "sourceBinding" in target
+                     and specification.get("sourceBinding") == target["sourceBinding"])
+            if bound and target["modality"] == "image":
+                production = specification.get("production", {})
+                bound = (isinstance(production, dict)
+                         and all(production.get(k) == target.get(k)
+                                 for k in ("classification", "semanticTarget", "semanticAnchor")))
+            if bound:
+                prepared = prepare_media_specification(specification, schemas=schemas,
+                                                       canonical_records=canonical_records)
+                row["specificationReadiness"] = prepared["specificationReadiness"]
+                if prepared["specificationReadiness"] == "READY":
+                    spec_key = prepared["compatibilityKey"]
+                    row["compatibilityKey"] = spec_key
+                    row["useBindingDigest"] = _hash({"requirement": key,
+                                                    "binding": prepared["useBindingDigest"]})
+                    unique.setdefault(spec_key, specification)
+            elif specification is not None:
+                row["specificationReadiness"] = "BLOCKED"
+            if row["specificationReadiness"] != "READY":
+                counts["missingSpecifications"] += 1
+        if row["requiredUseBlocked"]:
+            counts["requiredUseBlocked"] += 1
+        requirements.append(row)
+    audio = [spec for spec in unique.values() if spec["kind"] == "audio_source"]
+    images = [spec for spec in unique.values() if spec["kind"] == "image_source"]
+    return {"requirements": requirements, "counts": {**counts,
+            "imageClassifications": dict(classifications),
+            "uniqueReadySpecifications": len(unique), "uniqueReadyAudioSpecifications": len(audio),
+            "uniqueReadyImageSpecifications": len(images),
+            "audioUtterancesAcrossUniqueReadySpecs": sum(len(s["turns"]) for s in audio),
+            "aiImageSpecifications": sum(s["renderingOrigin"] == "ai_pre_generated" for s in images),
+            "deterministicImageSpecifications": sum(s["renderingOrigin"] == "deterministic_static_png_svg" for s in images),
+            "eligibleReusableAssets": None, "missingAssets": None},
+            "publicationEligible": False}
