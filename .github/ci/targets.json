@@ -68,6 +68,8 @@
       "curriculum_demand_reconciliation_product_revision": "7b1bd98e233247bb62a9ea41cbfe902f61772023",
       "curriculum_demand_accounting_fix_from": "b1a5b07944822d3c664afcf57a6208d598aa83d4",
       "curriculum_demand_accounting_fix_pin": "b1835c0164ff4855cf32f9291d029d7694677090",
+      "curriculum_semantic_evidence_fix_from": "68ac8fa79e205fcec393b984fb59215310310963",
+      "curriculum_semantic_evidence_fix_pin": "41b18e71defc82c10bfdff642cb4fc9b7949c304",
       "historical_pins": [
         ["4e72321f5ab6b96f621925a8195ac69a550cfe6b", "c36ba2180346bdb7475154820332c5d04b941456"],
         ["830beabc80e7c5c7fda05c6b3ec673cf89ad0e76", "dbc99e56ec3e415629313c0d151db88bb58f9a20"],
