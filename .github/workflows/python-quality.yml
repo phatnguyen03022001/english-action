@@ -3,37 +3,40 @@ name: Python Content Quality Engine
 on:
   push:
     branches: [main]
-    paths:
-      - 'english_action/**'
-      - 'tests/**'
-      - 'pyproject.toml'
-      - '.github/workflows/python-quality.yml'
-      - '.github/workflows/reusable-python-quality.yml'
-      - '.github/workflows/reusable-spec-validation.yml'
-      - '.github/workflows/central-private-ci.yml'
-      - '.github/ci/**'
-      - 'AGENTS.md'
-      - 'README.md'
-      - 'QUALITY_ENGINE.md'
   pull_request:
-    paths:
-      - 'english_action/**'
-      - 'tests/**'
-      - 'pyproject.toml'
-      - '.github/workflows/python-quality.yml'
-      - '.github/workflows/reusable-python-quality.yml'
-      - '.github/workflows/reusable-spec-validation.yml'
-      - '.github/workflows/central-private-ci.yml'
-      - '.github/ci/**'
-      - 'AGENTS.md'
-      - 'README.md'
-      - 'QUALITY_ENGINE.md'
 
 permissions:
   contents: read
 
 jobs:
+  classify-public-change:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      scope: ${{ steps.scope.outputs.scope }}
+      baseline: ${{ steps.scope.outputs.baseline }}
+    steps:
+      - name: Checkout exact public revision and history
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Setup Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.15.2'
+      - name: Classify against verified full baseline
+        id: scope
+        env:
+          PUBLIC_CI_TOKEN: ${{ github.token }}
+        run: python .github/ci/public_route.py
+
   synthetic-quality-tests:
+    needs: classify-public-change
+    if: needs.classify-public-change.outputs.scope != 'ci' && needs.classify-public-change.outputs.scope != 'documentation'
     runs-on: ubuntu-26.04
     timeout-minutes: 10
     steps:
@@ -48,15 +51,58 @@ jobs:
       - name: Install engine
         run: python -m pip install --disable-pip-version-check .
       - name: Install pinned test coverage instrumentation
+        if: needs.classify-public-change.outputs.scope != 'spec'
         run: python -m pip install --disable-pip-version-check coverage==7.18.0
       - name: Run public synthetic tests with measured line and branch coverage
+        if: needs.classify-public-change.outputs.scope != 'spec'
         run: |
           python -m coverage run --branch --source=english_action -m unittest discover -s tests -v
           python -m coverage report -m
+      - name: Run affected specification regression
+        if: needs.classify-public-change.outputs.scope == 'spec'
+        run: |
+          python -m unittest discover -s tests -p 'test_spec_validate.py' -v
+          python -m unittest discover -s tests -p 'test_feature_modules.py' -v
       - name: Run public synthetic specification validator smoke
         run: python -m english_action.spec_validate --root tests/fixtures/spec-validation
 
+  public-documentation:
+    needs: classify-public-change
+    if: needs.classify-public-change.outputs.scope == 'documentation'
+    runs-on: ubuntu-26.04
+    timeout-minutes: 5
+    steps:
+      - name: Checkout exact public revision
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Setup Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.15.2'
+      - name: Check documentation consistency and local links
+        env:
+          VERIFIED_BASELINE: ${{ needs.classify-public-change.outputs.baseline }}
+        run: |
+          git diff --check "$VERIFIED_BASELINE" HEAD --
+          python - <<'PYDOC'
+          from pathlib import Path
+          from english_action.english.spec_validate import Validator
+          root = Path.cwd()
+          path = root / "README.md"
+          validator = Validator(root)
+          lines = validator.read(path)
+          if lines is not None:
+              validator.links(path, lines)
+          for error in validator.errors:
+              print(error)
+          raise SystemExit(bool(validator.errors))
+          PYDOC
+
   central-ci-contract-tests:
+    needs: classify-public-change
+    if: needs.classify-public-change.outputs.scope != 'documentation'
     runs-on: ubuntu-26.04
     timeout-minutes: 10
     steps:
@@ -68,6 +114,8 @@ jobs:
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.15.2'
+      - name: Install existing Engine for CI validator contract tests
+        run: python -m pip install --disable-pip-version-check .
       - name: Verify pagination, per-SHA recovery, attribution and isolation
         run: python -m unittest discover -s .github/ci -p 'test_*.py' -v
       - name: Validate migrated shell and all workflow syntax
@@ -79,10 +127,3 @@ jobs:
           go run github.com/rhysd/actionlint/cmd/actionlint@v1.7.12 -color \
             -ignore '^label "ubuntu-26\.04" is unknown\.' \
             -ignore '^unexpected key "queue" for "concurrency" section\. expected one of "cancel-in-progress", "group"$'
-
-  central-private-verification:
-    if: github.event_name == 'push'
-    needs: central-ci-contract-tests
-    uses: ./.github/workflows/central-private-ci.yml
-    secrets:
-      english: ${{ secrets.english }}

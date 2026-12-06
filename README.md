@@ -110,11 +110,13 @@ which remain compatible for rollback.
 
 The central job reports **three distinct outcomes**:
 
-- **CURRENT_HEAD_GATE:** Every required suite of the immutable main snapshot must
-  have a latest, trusted PASS status for the configured Engine pin and this
-  workflow SHA. The gate checks the status ledger even when no tests are
-  selected, and blocks on a failing, missing, pending, foreign or mismatched
-  status. Main is rechecked after both repositories; a moving HEAD blocks.
+- **CURRENT_HEAD_GATE:** Every required group of the immutable main snapshot
+  must have complete current-input evidence. `FULL_PASS` means all groups
+  executed, `SCOPED_PASS` means fresh checks plus authenticated reuse, and
+  `REUSED_VERIFIED` means all groups are covered by applicable direct hosted
+  executions. `FAIL` and `BLOCKED` never satisfy an obligation. The gate
+  rechecks latest statuses, direct execution origins and all three main SHAs
+  before reporting success. Full mode never takes a reuse shortcut.
 - **HISTORICAL_COMPATIBILITY_AUDIT:** Every older SHA retains its own actual
   suite statuses and linked diagnostic run. Historical test FAILs are listed
   separately and do not fail the current HEAD gate or the aggregate workflow.
@@ -161,42 +163,88 @@ policy denial is NOT VERIFIED, never a synthetic PASS.
 | english-content | Same `english-content.pin` | central-ci/spawn-draft | Public Spawn regressions; seven recipes; synthetic media integrity; draft/HOLD and rights gates; replay/conflict; negative contracts and media mismatch |
 
 Each suite uses an exact source checkout and a fresh venv with the specified
-public implementation. All command output is suppressed; only metadata and
-PASS/FAIL/BLOCKED leave scratch. The source commit's status links to the central
+public implementation. All command output is suppressed; only redacted outcomes, numeric test accounting and verification metadata leave scratch. The source commit's status links to the central
 run and records central workflow SHA plus implementation pin. Central unittest checks also emit numeric executed-test and skipped-test totals; raw private diagnostics remain redacted. Missing unittest discovery summaries block the check. Technical suite PASS
 does not promote generated content's NOT_VERIFIED editorial/rights state.
 Central tests use only synthetic/public fixtures.
 
 ### Catch-up and manual recovery
 
-- Schedule: minute 17 and 47 each hour. GitHub may delay/drop scheduled runs.
-  Existing public push CI also calls this workflow after central contract tests;
-  routine source discovery needs no workflow in either private repository.
+- Schedule: once daily at 03:17 UTC. GitHub may delay/drop scheduled runs.
+  Public pushes execute the public verification workflow, not Central Private CI.
+  Once source changes, Factory synchronization and immutable pin configuration
+  are complete, dispatch Central Private CI explicitly.
+- Public routing compares the exact current tree against a trusted successful
+  full public hosted run on main. README-only changes run document consistency
+  and local-link checks; CI-only changes run CI contracts and workflow syntax;
+  the isolated specification validator domain runs its affected regression,
+  module compatibility checks, smoke and CI contracts. Unknown/mixed changes,
+  missing evidence and changed routing inputs fall back to full public tests.
+  Scoped public runs never serve as full regression baselines.
 - The migration baselines and pins live in [targets.json](.github/ci/targets.json).
-  Discovery compares each baseline to a single immutable main snapshot, paginates
-  the complete history and includes the baseline. It never uses a latest-only
-  cursor, timestamp or cache as proof of completed checks.
-- Every source commit is checked, including documentation-only commits. Each
-  invocation prioritizes the latest main SHA's missing suites, then fills the
-  remaining slots with oldest incomplete SHAs (up to `batch_size` per repository).
-  Newer success cannot cover a missing older result. Pending/error, missing contexts,
-  foreign status authors and wrong pins are retried; terminal historical test
-  failures stay attributed to their own SHA and are not relabelled. HEAD statuses
-  must additionally match this workflow SHA before they can be reused.
-  A BLOCKED result stops advancement within that repository.
+  Discovery compares each baseline to a single immutable main snapshot and
+  paginates the complete history. In current mode the private runner checks
+  the current head's required verification groups. It does not imply historical
+  verification of intervening SHAs.
 - Open **Actions → Central Private Repository CI → Run workflow** on main.
-  Choose all and leave SHA empty to catch up; or choose exactly english or
-  english-content with a full lowercase 40-character SHA to force rerun.
-  Manual SHA must be on main at/after the migration baseline.
-- Cancellation/runner loss leaves pending/missing status and is recovered by the
-  next invocation. A test failure remains red on its own SHA and can be rerun
-  manually. BLOCKED maps to status error; skipped/unrun suites never map to success.
-  A no-work run still verifies the HEAD statuses and historical ledger;
-  it cannot infer success from older HEAD checks or erase failed source statuses.
-- Statuses are the durable per-SHA ledger. A 1000-page API safety bound fails
-  closed without discarding history. Each command has a 5-minute timeout;
-  the central job is bounded to 45 minutes. No concurrency cancellation group,
-  source mutation, external service, artifact or private cache is used.
+  Choose current and all with SHA empty for current-head recovery. Choose full
+  and all with SHA empty to execute every required current-head suite again,
+  including when a prior status passed. Select one repository and an exact
+  lowercase SHA for a manual rerun. Choose historical for the read-only audit.
+- For current-head content-quality, equivalent mandatory private unittest
+  subsets are accounted for in one complete discovery/execution. The runner
+  checks exact membership and zero-skip mandatory counts; only numeric outcomes
+  leave scratch. Source-binding regression with its real schema environment and
+  the separate Spawn gate remain independently executed. Historical source
+  replay retains its legacy subset executions and pin boundaries.
+- Cancellation/runner loss leaves pending/missing status and is recovered by
+  the next invocation. Failed status stays attributed to its SHA; manual rerun
+  may retest it. BLOCKED maps to status error; skipped/unrun suites never map
+  to success. No source mutation, private artifact upload, external service
+  or persistent cache is used. Commands have a bounded timeout and the
+  central job is bounded to 45 minutes.
+
+### Private routing and evidence (R01)
+
+The verified pre-cutover source anchors in `targets.json` establish the
+append-only ledger boundary. Version 1 fingerprints bind the effective
+immutable Engine and Product adoption contract, relevant Git tree entries,
+central verification implementation, resolved package metadata, Python,
+platform, runner image and toolchain. The existing commit-status contexts link
+to the actual hosted run and attempt; its structured log includes complete
+group receipts, never private paths or diagnostics. A reused receipt points
+directly to an authenticated executed receipt with the same fingerprint.
+Latest failed, pending, foreign, incomplete or superseded evidence cannot
+be bypassed by choosing an older success. Missing evidence or execution-input
+changes cause fresh verification. Unavailable immutable transition anchors
+block content verification. Legacy PASS remains historical execution evidence,
+not a version 1 reusable group receipt.
+
+The bounded Factory routes are ordinary documentation changes to
+`docs/quality-stress-audit.md`, additions of regular immutable plain lexical
+batch files, and replayable append-only canonical ledger transitions.
+Documentation uses the existing link validator and Git diff consistency
+checks. Lexical additions use the pinned Engine's real prepare/graph checks
+and the current ledger check; accumulated unapplied batches are validated
+together without writing canonical state. The CI adapter reconstructs applied
+preparation, draft-revision and evidence-binding operations against the verified
+prior ledger. Immutable candidate artifacts cannot be changed in place.
+Current text cohorts with the recognized curriculum shape use the existing
+Factory reconstruction and qualification adapter, with no invented evidence
+admissions or publication. Those cohorts receive broader checks. Ledger
+changes retain the affected private integration suite because it reads the
+ledger. The independent public Engine regressions, schema parity, F01 source
+binding and Spawn checks are reusable only when their material inputs match.
+Other documentation, normative contracts, unknown or mixed changes and
+unsupported artifact shapes fall back to broader verification. An unsupported
+transition or missing authoritative binding cannot receive a content PASS
+merely because general regression tests pass.
+
+Same-head partial evidence is conservatively refreshed at suite granularity
+when preserving the existing direct origin is not possible. Expired hosted
+logs, changed environment or absent runner-image identity may eliminate
+reuse. The bounded status search does not treat a missing baseline as proof.
+No external evidence service or new storage is introduced.
 
 ### Cutover and rollback
 

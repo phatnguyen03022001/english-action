@@ -6,9 +6,9 @@ on:
   workflow_dispatch:
     inputs:
       mode:
-        description: Current-head verification or read-only historical compatibility audit
+        description: Current-head verification, explicit full verification, or read-only historical audit
         type: choice
-        options: [current, historical]
+        options: [current, full, historical]
         default: current
       source_repository:
         description: Verify both repositories, or select one repository
@@ -19,7 +19,7 @@ on:
         description: Optional full lowercase 40-character SHA; requires one repository
         type: string
         required: false
-  # Bootstrap and verify central changes from the existing public CI only.
+  # Retain reusable API compatibility; public push no longer calls this workflow.
   workflow_call:
     inputs:
       source_repository:

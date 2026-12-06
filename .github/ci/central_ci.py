@@ -22,6 +22,10 @@ ROOT = Path(__file__).resolve().parent
 CONFIG = json.loads((ROOT / "targets.json").read_text())
 SHA = re.compile(r"[0-9a-f]{40}")
 CONTEXT = "central-ci/"
+SUCCESS_OUTCOMES = {"PASS", "FULL_PASS", "SCOPED_PASS", "REUSED_VERIFIED"}
+STATUS_STATES = dict.fromkeys(SUCCESS_OUTCOMES, "success") | {
+    "FAIL": "failure", "BLOCKED": "error", "RUNNING": "pending"}
+STATUS_PATTERN = r"(PASS|FULL_PASS|SCOPED_PASS|REUSED_VERIFIED|FAIL|BLOCKED|RUNNING) wf=([0-9a-f]{40}) pin=([0-9a-f]{40})"
 
 
 class Blocked(Exception):
@@ -154,13 +158,11 @@ class GitHub:
         return {"meta": meta, "records": records, "unavailable_attempts": unavailable}
 
     def status(self, repo, sha, suite, outcome, pin):
-        states = {"PASS": "success", "FAIL": "failure",
-                  "BLOCKED": "error", "RUNNING": "pending"}
         workflow = valid_sha(os.environ["GITHUB_SHA"])
         run = os.environ["GITHUB_RUN_ID"]
         url = f"https://github.com/{CONFIG['owner']}/english-action/actions/runs/{run}"
         return self.request(f"/repos/{CONFIG['owner']}/{repo}/statuses/{sha}", {
-            "state": states[outcome], "context": CONTEXT + suite,
+            "state": STATUS_STATES[outcome], "context": CONTEXT + suite,
             "description": f"{outcome} wf={workflow} pin={pin}",
             "target_url": url,
         })
@@ -180,7 +182,7 @@ def trusted_outcome(item, pin, creator, workflow_sha=None):
     if not isinstance(item, dict) or (item.get("creator") or {}).get("login") != creator:
         return None
     match = re.fullmatch(
-        r"(PASS|FAIL|BLOCKED|RUNNING) wf=([0-9a-f]{40}) pin=([0-9a-f]{40})",
+        STATUS_PATTERN,
         item.get("description") or "",
     )
     if not match:
@@ -188,8 +190,7 @@ def trusted_outcome(item, pin, creator, workflow_sha=None):
     outcome, workflow, actual_pin = match.groups()
     if actual_pin != pin or (workflow_sha is not None and workflow != workflow_sha):
         return None
-    if item.get("state") != {"PASS": "success", "FAIL": "failure",
-                              "BLOCKED": "error", "RUNNING": "pending"}[outcome]:
+    if item.get("state") != STATUS_STATES[outcome]:
         return None
     url = item.get("target_url") or ""
     if not re.fullmatch(
@@ -591,7 +592,9 @@ def historical_log_records(data, attempt):
                             record = json.loads(b"{" + body)
                             keys = ("repository", "source_sha", "workflow_sha", "pin", "suite", "outcome")
                             records.append({**{key: record[key] for key in keys},
-                                            "timestamp": timestamp, "attempt": attempt})
+                                            "timestamp": timestamp, "attempt": attempt,
+                                            **({"verification": record["verification"]}
+                                               if "verification" in record else {})})
                         except (ValueError, KeyError, TypeError):
                             continue
             if not found:
@@ -650,7 +653,7 @@ def historical_declared_pins(target, history, public_history):
 def historical_status(api, repo, sha, suite, item, creator, public_history):
     """Validate a status against the originating immutable workflow and execution log."""
     description = item.get("description")
-    match = re.fullmatch(r"(PASS|FAIL|BLOCKED|RUNNING) wf=([0-9a-f]{40}) pin=([0-9a-f]{40})",
+    match = re.fullmatch(STATUS_PATTERN,
                          description) if isinstance(description, str) else None
     url = item.get("target_url")
     run_match = (re.fullmatch(rf"https://github\.com/{re.escape(CONFIG['owner'])}/english-action/actions/runs/([1-9][0-9]*)", url)
@@ -716,10 +719,21 @@ def historical_status(api, repo, sha, suite, item, creator, public_history):
             return gap("UNVERIFIED", "EXECUTION_LOG_UNAVAILABLE")
         return gap("INVALID_ATTRIBUTION", "EXECUTION_RECORD_MISMATCH")
     record = min(matching, key=lambda pair: pair[0])[1]
+    if outcome in {"FULL_PASS", "SCOPED_PASS", "REUSED_VERIFIED"}:
+        manifest = record.get("verification")
+        if (config.get("verification_evidence_version") != 1
+                or not isinstance(manifest, dict)
+                or manifest.get("attempt") != record["attempt"]
+                or manifest.get("baseline_sha") != configured.get("verification_baseline")
+                or meta.get("path") != ".github/workflows/central-private-ci.yml"
+                or (meta.get("head_repository") or {}).get("full_name") != f"{CONFIG['owner']}/english-action"):
+            return gap("INVALID_ATTRIBUTION", "VERIFICATION_MANIFEST_MISMATCH")
     return outcome, pin, {**expected, "status_context": CONTEXT + suite,
                           "status_creator": creator, "status_state": item["state"],
                           "status_timestamp": item["created_at"], "execution_timestamp": record["timestamp"],
-                          "diagnostic_run": url, "run_attempt": record["attempt"]}, None
+                          "diagnostic_run": url, "run_attempt": record["attempt"],
+                          **({"verification": record["verification"]}
+                             if outcome in {"FULL_PASS", "SCOPED_PASS", "REUSED_VERIFIED"} else {})}, None
 
 
 def historical_audit(api, repo, target, history, creator, workflow_sha):
@@ -728,6 +742,7 @@ def historical_audit(api, repo, target, history, creator, workflow_sha):
     declared = historical_declared_pins(target, history, public_history)
     counts = dict.fromkeys(("trusted_pass_suites", "failed_suites", "historical_blocked_suites",
                             "trusted_pass_statuses", "trusted_fail_statuses", "trusted_blocked_statuses",
+                            "scoped_statuses", "reused_statuses",
                             "blocked_suites", "incomplete_suites", "invalid_attribution_suites",
                             "missing_evidence_suites", "missing_status_suites", "unverified_suites", "other_pin_evidence_suites",
                             "wrong_pin_only_suites", "compatibility_passed_suites",
@@ -742,6 +757,10 @@ def historical_audit(api, repo, target, history, creator, workflow_sha):
             compatible = None
             for item in items:
                 outcome, pin, evidence, gap = historical_status(api, repo, sha, suite, item, creator, public_history)
+                if evidence is not None and outcome in {"FULL_PASS", "SCOPED_PASS", "REUSED_VERIFIED"}:
+                    from private_evidence import manifest_valid
+                    if not manifest_valid(evidence.get("verification"), suite, targets[sha], outcome):
+                        outcome, evidence = "UNVERIFIED", None
                 # Statuses are newest first; newer evidence under a different pin
                 # cannot erase the original execution or supersede this contract.
                 if pin == required_pin and compatible is None:
@@ -756,8 +775,9 @@ def historical_audit(api, repo, target, history, creator, workflow_sha):
                 if evidence is not None:
                     outcomes.add(outcome)
                     evidence_pins.add(pin)
-                    counts[{"PASS": "trusted_pass_statuses", "FAIL": "trusted_fail_statuses",
-                            "BLOCKED": "trusted_blocked_statuses"}[outcome]] += 1
+                    counts[{"PASS": "trusted_pass_statuses", "FULL_PASS": "trusted_pass_statuses",
+                            "SCOPED_PASS": "scoped_statuses", "REUSED_VERIFIED": "reused_statuses",
+                            "FAIL": "trusted_fail_statuses", "BLOCKED": "trusted_blocked_statuses"}[outcome]] += 1
                     print(json.dumps({"kind": "HISTORICAL_TEST_FAILURE" if outcome == "FAIL"
                                       else "HISTORICAL_EXECUTION", **evidence,
                                       "declared_pin": declared[sha], "required_pin": required_pin},
@@ -765,16 +785,17 @@ def historical_audit(api, repo, target, history, creator, workflow_sha):
             missing = not items or not outcomes and not invalid and not unverified
             other_pin = bool(evidence_pins - {required_pin})
             wrong_pin_only = other_pin and required_pin not in evidence_pins
-            compatibility = compatible if compatible in {"PASS", "FAIL"} else "COMPATIBILITY_NOT_VERIFIED"
+            compatibility = ("FULL_PASS" if compatible == "FULL_PASS" else
+                             compatible if compatible in {"PASS", "FAIL"} else "COMPATIBILITY_NOT_VERIFIED")
             blocked = compatible == "BLOCKED"
             incomplete = invalid or unverified or missing or (compatibility == "COMPATIBILITY_NOT_VERIFIED" and not blocked)
             for key, value in {
-                "trusted_pass_suites": "PASS" in outcomes, "failed_suites": "FAIL" in outcomes,
+                "trusted_pass_suites": bool(outcomes & {"PASS", "FULL_PASS"}), "failed_suites": "FAIL" in outcomes,
                 "historical_blocked_suites": "BLOCKED" in outcomes, "blocked_suites": blocked,
                 "incomplete_suites": incomplete, "invalid_attribution_suites": invalid,
                 "missing_evidence_suites": missing, "missing_status_suites": not items, "unverified_suites": unverified,
                 "other_pin_evidence_suites": other_pin, "wrong_pin_only_suites": wrong_pin_only,
-                "compatibility_passed_suites": compatibility == "PASS",
+                "compatibility_passed_suites": compatibility in {"PASS", "FULL_PASS"},
                 "compatibility_failed_suites": compatibility == "FAIL",
                 "compatibility_not_verified": compatibility == "COMPATIBILITY_NOT_VERIFIED",
             }.items():
@@ -892,6 +913,46 @@ def command(args, cwd, env=None, timeout=600, *, test_counts=None, expected_test
         raise Blocked("Command unavailable or timed out; details redacted") from None
 
 
+def grouped_command(python, cwd, env, start, mandatory):
+    """Execute the full integration discovery once with strict group accounting."""
+    fields = {"discovered", "executed", "passed", "failed", "skipped",
+              "errored", "expected_failures", "unexpected_successes"}
+    args = [str(python), "-c",
+            "import runpy,sys;runpy.run_path(sys.argv.pop(1),run_name='__main__')",
+            str(ROOT / "grouped_unittest.py"), start, json.dumps(mandatory)]
+    try:
+        with tempfile.TemporaryFile() as diagnostics:
+            result = subprocess.run(args, cwd=cwd, env=env, stdout=subprocess.DEVNULL,
+                                    stderr=diagnostics, timeout=600, check=False)
+            diagnostics.seek(0, os.SEEK_END)
+            diagnostics.seek(max(0, diagnostics.tell() - 16384))
+            lines = diagnostics.read().splitlines()
+        prefix = b"CENTRAL_GROUPED_RESULT "
+        summaries = [line[len(prefix):] for line in lines if line.startswith(prefix)]
+        if len(summaries) != 1 or not lines[-1].startswith(prefix):
+            raise Blocked("Grouped unittest execution evidence unavailable; details redacted")
+        counts = json.loads(summaries[0])
+        if set(counts) != {"integration", "mandatory"} or len(counts["mandatory"]) != len(mandatory):
+            raise ValueError
+        def complete(row, expected=None):
+            return (set(row) == fields and all(type(v) is int and v >= 0 for v in row.values())
+                    and row["discovered"] > 0 and row["discovered"] == row["executed"]
+                    and (expected is None or row["discovered"] == expected)
+                    and sum(row[k] for k in fields - {"discovered", "executed"}) == row["executed"])
+        total, groups = counts["integration"], counts["mandatory"]
+        if (not complete(total)
+                or not all(complete(row, expected) for row, (_, expected) in zip(groups, mandatory))
+                or any(sum(row[k] for row in groups) > total[k] for k in fields)):
+            raise ValueError
+        passed = (not any(total[k] for k in ("failed", "errored", "unexpected_successes"))
+                  and all(row["passed"] == row["discovered"] for row in groups))
+        if result.returncode != (0 if passed else 1):
+            raise Blocked("Grouped unittest exit and outcomes disagree; details redacted")
+        return passed, counts
+    except (OSError, subprocess.TimeoutExpired, ValueError, TypeError, KeyError):
+        raise Blocked("Invalid grouped unittest evidence; details redacted") from None
+
+
 def checkout(repo, sha, path, token=None, *, history=False):
     path.mkdir()
     env = clean_env()
@@ -910,6 +971,27 @@ def checkout(repo, sha, path, token=None, *, history=False):
                                      env=clean_env(), text=True).strip()
     if actual != sha:
         raise Blocked("Checkout identity mismatch")
+
+
+def mandatory_group_counts(target):
+    """Exact adoption-specific mandatory private unittest counts."""
+    curriculum_count = (86 if target.get("curriculum_transfer_horizon_fix_active")
+                        else 84 if target.get("curriculum_semantic_evidence_fix_active")
+                        else 76 if target.get("curriculum_demand_accounting_fix_active")
+                        else 69 if target.get("curriculum_demand_reconciliation_active")
+                        else 55 if target.get("curriculum_image_semantic_active")
+                        else 44 if target.get("curriculum_contract_fix_active")
+                        else 30 if target.get("curriculum_media_fix_active") else 23)
+    groups = (
+        ("E02", "e02_active", 12 if target.get("eligibility_active") else
+         11 if target.get("contract_gap_active") else 8),
+        ("E03", "e03_active", 21), ("E04", "e04_active", 21),
+        ("E05", "e05_active", 23), ("INT-02", "int02_active", 6),
+        ("INT-01", "int01_active", 12), ("INT-03", "int03_active", 18),
+        ("ELIGIBILITY", "eligibility_active", 6),
+        ("CURRICULUM", "curriculum_enforcement_active", curriculum_count),
+    )
+    return {group: count for group, flag, count in groups if target.get(flag)}
 
 
 def verify(repo, sha, target, suite, token):
@@ -1083,39 +1165,164 @@ def verify(repo, sha, target, suite, token):
             env["PATH"] = str(python.parent) + os.pathsep + env["PATH"]
         else:
             raise Blocked("Unknown suite")
+        # Separate F01 uses the real schema environment; its semantics differ
+        # from the generic public Engine discovery. The private subsets and
+        # full integration share the same interpreter, cwd and authority roots.
+        required_counts = mandatory_group_counts(target)
+        mandatory = [(group, args, required_counts[group]) for group, args in (
+            ("E02", e02_command), ("E03", e03_command), ("E04", e04_command), ("E05", e05_command),
+            ("INT-02", int02_command), ("INT-01", int01_command), ("INT-03", int03_command),
+            ("ELIGIBILITY", eligibility_command), ("CURRICULUM", curriculum_command),
+        ) if args is not None]
+        private_env = ({**env, "ENGLISH_PRODUCT_AUTHORITY_ROOTS": json.dumps(product_roots)}
+                       if product_roots else env)
+        grouped = bool(target.get("group_private") and mandatory and private_command)
+        if grouped:
+            commands = [args for args in commands if args is not private_command
+                        and not any(args is subset for _, subset, _ in mandatory)]
+        # Current-head evidence routing executes the same existing commands,
+        # skipping only complete, authenticated, input-equivalent obligations.
+        plan = target.get("_plan")
+        if plan is not None:
+            return verify_planned(plan, python, source, env, private_env, commands,
+                                  regression_command, private_command, mandatory)
         # Execute every check, preserving failure even if a subsequent check passes.
         counts = []
         outcomes = [command(
             args, source,
             env=({**env, "ENGLISH_CONTENT_SCHEMA_ROOT": str(schema_root)}
-                 if args is regression_command else
-                 {**env, "ENGLISH_PRODUCT_AUTHORITY_ROOTS": json.dumps(product_roots)}
-                 if (args is private_command or args is e02_command or args is e03_command
-                     or args is e05_command or args is int02_command
-                     or args is int01_command or args is int03_command
-                     or args is eligibility_command or args is curriculum_command) and product_roots else env),
+                 if args is regression_command else private_env
+                 if args is private_command or any(args is subset for _, subset, _ in mandatory)
+                 else env),
             test_counts=counts if args[1:3] == ["-m", "unittest"] else None,
-            expected_tests=(9 if args is regression_command
-                            else (12 if target.get("eligibility_active") else 11 if target.get("contract_gap_active") else 8) if args is e02_command
-                            else 21 if args is e03_command or args is e04_command
-                            else 23 if args is e05_command else 6 if args is int02_command
-                            else 12 if args is int01_command else 18 if args is int03_command
-                            else 6 if args is eligibility_command else (86 if target.get("curriculum_transfer_horizon_fix_active") else 84 if target.get("curriculum_semantic_evidence_fix_active") else 76 if target.get("curriculum_demand_accounting_fix_active") else 69 if target.get("curriculum_demand_reconciliation_active") else 55 if target.get("curriculum_image_semantic_active") else 44 if target.get("curriculum_contract_fix_active") else 30 if target.get("curriculum_media_fix_active") else 23) if args is curriculum_command else None),
+            expected_tests=(9 if args is regression_command else
+                            next((expected for _, subset, expected in mandatory
+                                  if args is subset), None)),
         ) for args in commands]
+        grouped_counts = None
+        if grouped:
+            ok, grouped_counts = grouped_command(
+                python, source, private_env, private_command[5],
+                [(args[7], expected) for _, args, expected in mandatory])
+            outcomes.append(ok)
+            total = grouped_counts["integration"]
+            counts.append({"tests": total["executed"], "skipped": total["skipped"],
+                           "failures": total["failed"], "errors": total["errored"]})
         if counts:
             print(json.dumps({"repository": f"{CONFIG['owner']}/{repo}",
                               "source_sha": sha, "workflow_sha": os.environ["GITHUB_SHA"],
                               "pin": target["pin"], "suite": suite,
                               "check_outcomes": ["PASS" if ok else "FAIL" for ok in outcomes],
-                              "test_counts": counts}, sort_keys=True), flush=True)
+                              "test_counts": counts,
+                              **({"grouped_test_counts": grouped_counts,
+                                  "mandatory_group_ids": [group for group, _, _ in mandatory]}
+                                 if grouped else {})},
+                             sort_keys=True), flush=True)
         return "PASS" if all(outcomes) else "FAIL"
 
 
-def record(repo, sha, suite, outcome, pin):
+def verify_planned(plan, python, source, env, private_env, commands,
+                   regression_command, private_command, mandatory):
+    """Execute existing verification commands under complete current obligations."""
+    from private_evidence import FACTORY_DOCUMENTATION
+    plan.prepare(python, source, env)
+    outcomes = []
+    if plan.suite == "spec-validation":
+        groups = ("spec",)
+    elif plan.suite == "content-quality":
+        if (not mandatory or private_command is None or regression_command is None
+                or private_command in commands or len(commands) != 3
+                or commands[-1] is not regression_command):
+            raise Blocked("Current integration obligations unavailable")
+        groups = ("schema", "engine", "source-binding")
+    elif plan.suite == "spawn-draft":
+        groups = ("spawn-regression", "spawn-gate")
+    else:
+        raise Blocked("Unknown current verification suite")
+    if len(groups) != len(commands):
+        raise Blocked("Verification command/obligation mismatch")
+    for group, args in zip(groups, commands):
+        if not plan.needs(group):
+            continue
+        counts = []
+        test_command = args[1:3] == ["-m", "unittest"]
+        ok = command(
+            args, source,
+            env=({**env, "ENGLISH_CONTENT_SCHEMA_ROOT": str(source / "schemas")}
+                 if args is regression_command else env),
+            test_counts=counts if test_command else None,
+            expected_tests=9 if args is regression_command else None,
+        )
+        outcomes.append(ok)
+        if ok:
+            plan.passed(group, {"test_counts": counts} if test_command else {"checks": 1})
+    blocked_content = False
+    if plan.suite == "content-quality":
+        if plan.needs("integration"):
+            ok, counts = grouped_command(
+                python, source, private_env, private_command[5],
+                [(args[7], expected) for _, args, expected in mandatory])
+            outcomes.append(ok)
+            if ok:
+                plan.passed("integration", {"grouped_test_counts": counts,
+                            "mandatory_group_ids": [group for group, _, _ in mandatory]})
+        if plan.needs("content"):
+            ok = command([str(python), "-m", "english_action.content.cli", "check",
+                          "--schemas", "schemas", "--state", "data/state/candidates-state.json"],
+                         source, env=env)
+            outcomes.append(ok)
+            if ok:
+                try:
+                    result = subprocess.run(
+                        [str(python), "-c",
+                         "import runpy,sys;runpy.run_path(sys.argv.pop(1),run_name='__main__')",
+                         str(ROOT / "content_transition.py"), plan.base, plan.sha,
+                         json.dumps(plan.additions)], cwd=source, env=private_env,
+                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                        timeout=600, check=False)
+                except (OSError, subprocess.TimeoutExpired):
+                    raise Blocked("Content transition verification unavailable") from None
+                if result.returncode not in {0, 1, 2}:
+                    raise Blocked("Content transition verifier execution incomplete")
+                if result.returncode == 1:
+                    outcomes.append(False)
+                elif plan.content_invalid:
+                    outcomes.append(False)
+                elif result.returncode == 2 or plan.content_blocked:
+                    blocked_content = True
+                else:
+                    plan.passed("content", {"checks": 2})
+        if plan.needs("documents"):
+            doc_program = (
+                "import sys; from pathlib import Path; "
+                "from english_action.english.spec_validate import Validator; "
+                "root=Path.cwd(); v=Validator(root); "
+                "[(v.links(root/p,v.read(root/p) or [])) for p in sys.argv[1:]]; "
+                "sys.exit(bool(v.errors))"
+            )
+            ok = command([str(python), "-c", doc_program, *sorted(FACTORY_DOCUMENTATION)],
+                         source, env=env)
+            outcomes.append(ok)
+            consistent = command(["git", "--no-replace-objects", "diff", "--check",
+                                  plan.base, plan.sha, "--", *sorted(FACTORY_DOCUMENTATION)],
+                                 source, env=env)
+            outcomes.append(consistent)
+            if ok and consistent:
+                plan.passed("documents", {"checks": 2})
+    if not all(outcomes):
+        return "FAIL"
+    if blocked_content:
+        return "BLOCKED"
+    return plan.outcome()
+
+
+def record(repo, sha, suite, outcome, pin, *, verification=None):
     # Deliberately metadata only; no private stdout/stderr, paths or test names.
     evidence = {"repository": f"{CONFIG['owner']}/{repo}", "source_sha": sha,
                 "workflow_sha": os.environ["GITHUB_SHA"], "pin": pin,
                 "suite": suite, "outcome": outcome}
+    if verification is not None:
+        evidence["verification"] = verification
     line = json.dumps(evidence, sort_keys=True)
     print(line, flush=True)
     summary = os.environ.get("GITHUB_STEP_SUMMARY")
@@ -1147,7 +1354,8 @@ def run(api, repo, target, work, *, head_sha=None, history=None):
                 # This also proves statuses:write before executing private code.
                 api.status(repo, sha, suite, "RUNNING", revision_target["pin"])
                 configured = {**revision_target, "product_lock_active": sha in locked,
-                              "f01_active": sha in f01_revisions}
+                              "f01_active": sha in f01_revisions,
+                              "group_private": sha == head_sha}
                 if configured.get("e02_active") and repo == "english-content" and suite == "content-quality":
                     if product_history is None:
                         product_history = frozenset(api.history("english", CONFIG["targets"]["english"]))
@@ -1177,8 +1385,10 @@ def main():
     repository = os.environ.get("SOURCE_REPOSITORY", "all") or "all"
     manual_sha = os.environ.get("SOURCE_SHA", "")
     mode = os.environ.get("CI_MODE", "current")
-    if mode not in {"current", "historical"}:
+    if mode not in {"current", "full", "historical"}:
         raise Blocked("Unsupported CI mode")
+    if mode == "full" and (repository != "all" or manual_sha):
+        raise Blocked("Full verification requires all current repositories and no manual SHA")
     if mode == "historical" and manual_sha:
         raise Blocked("Historical audit does not accept an exact SHA")
     if repository not in {"all", *CONFIG["targets"]}:
@@ -1190,6 +1400,12 @@ def main():
     if not isinstance(creator, str) or not creator:
         raise Blocked("Token identity could not be verified")
     workflow_sha = valid_sha(os.environ.get("GITHUB_SHA", ""))
+    if CONFIG.get("verification_evidence_version") == 1 and mode != "historical":
+        from private_evidence import run_current
+        try:
+            return run_current(api, creator, workflow_sha, repository, manual_sha, mode)
+        except (KeyError, TypeError, ValueError, AttributeError, OSError, subprocess.SubprocessError):
+            raise Blocked("Current verification unavailable; details redacted") from None
     bad = False
     snapshots = {}
     for repo, target in CONFIG["targets"].items():
@@ -1214,21 +1430,22 @@ def main():
             else:
                 print(json.dumps({"repository": f"{CONFIG['owner']}/{repo}",
                                   "status": "HISTORICAL_NOT_RUN"}), flush=True)
-                work = select_work(api, repo, target, manual_sha, creator,
-                                   history=history, workflow_sha=workflow_sha)
+                work = ([(head, target["suites"])] if mode == "full" else
+                        select_work(api, repo, target, manual_sha, creator,
+                                    history=history, workflow_sha=workflow_sha))
                 bad |= run(api, repo, target, work, head_sha=head, history=history)
             snapshots[repo] = (head, current_target)
         except Blocked as error:
             print(f"BLOCKED: {repo}; {error}", flush=True)
             print(json.dumps({"repository": f"{CONFIG['owner']}/{repo}",
-                              "status": "CURRENT_HEAD_BLOCKED" if mode == "current"
+                              "status": "CURRENT_HEAD_BLOCKED" if mode != "historical"
                               else "HISTORICAL_BLOCKED"}), flush=True)
             bad = True
     # Recheck after both repositories: a newly advanced main cannot inherit
     # another revision's PASS, including when main moves during the second repo.
     for repo, (head, current_target) in snapshots.items():
         try:
-            if mode == "current":
+            if mode != "historical":
                 # Independent of work selection, even on a no-op or manual
                 # rerun of an older revision. Never accept a stale head.
                 bad |= current_head_gate(api, repo, head, current_target, creator, workflow_sha) != "PASS"
@@ -1241,13 +1458,16 @@ def main():
             reason = str(error) if isinstance(error, Blocked) else "main identity or gate unavailable"
             print(f"BLOCKED: {repo}; {reason}", flush=True)
             print(json.dumps({"repository": f"{CONFIG['owner']}/{repo}",
-                              "status": "CURRENT_HEAD_BLOCKED" if mode == "current"
+                              "status": "CURRENT_HEAD_BLOCKED" if mode != "historical"
                               else "HISTORICAL_BLOCKED"}), flush=True)
             bad = True
     return int(bad)
 
 
 if __name__ == "__main__":
+    # Use the same module/Blocked class when the current evidence adapter
+    # imports the runner during direct script execution.
+    sys.modules["central_ci"] = sys.modules[__name__]
     try:
         sys.exit(main())
     except Blocked as error:

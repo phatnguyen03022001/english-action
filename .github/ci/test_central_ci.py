@@ -1021,7 +1021,8 @@ class RecoveryTests(unittest.TestCase):
     def test_previously_failed_head_blocks_even_when_no_new_work(self):
         head = self.api.hist[-1]
         self.api.status_map[head] = [status("one", "failure"), status("two")]
-        with patch.dict(os.environ, {"CENTRAL_CI_TOKEN": "private",
+        with patch.object(ci, "CONFIG", {**ci.CONFIG, "verification_evidence_version": 0}), \
+                patch.dict(os.environ, {"CENTRAL_CI_TOKEN": "private",
                                      "GITHUB_SHA": "b" * 40, "GITHUB_RUN_ID": "123",
                                      "SOURCE_REPOSITORY": "english", "SOURCE_SHA": ""}), \
                 patch.object(ci, "GitHub", return_value=self.api), \
@@ -1034,7 +1035,8 @@ class RecoveryTests(unittest.TestCase):
         def request(path):
             return ({"login": "token-owner"} if path == "/user" else
                     {"sha": self.api.hist[-1]})
-        with patch.dict(os.environ, {"CENTRAL_CI_TOKEN": "private",
+        with patch.object(ci, "CONFIG", {**ci.CONFIG, "verification_evidence_version": 0}), \
+                patch.dict(os.environ, {"CENTRAL_CI_TOKEN": "private",
                                      "GITHUB_SHA": "b" * 40,
                                      "SOURCE_REPOSITORY": "english", "SOURCE_SHA": ""}), \
                 patch.object(ci, "GitHub", return_value=self.api), \
@@ -1212,6 +1214,24 @@ class PolicyGateTests(unittest.TestCase):
         self.assertEqual(self.api.results, [])
         self.assertIn("main advanced during verification", logs.getvalue())
         self.assertIn("HISTORICAL_BLOCKED", logs.getvalue())
+
+    def test_explicit_full_mode_cannot_reuse_passing_statuses(self):
+        self.api.status_map[self.head] = [status("one"), status("two")]
+        with patch.object(ci, "CONFIG", self.config), \
+                patch.object(ci, "GitHub", return_value=self.api), \
+                patch.object(self.api, "request", create=True, side_effect=self.request), \
+                patch.dict(os.environ, self.env | {"CI_MODE": "full", "SOURCE_REPOSITORY": "all"}, clear=True), \
+                patch.object(ci, "verify", return_value="PASS") as verify, \
+                contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(ci.main(), 0)
+        self.assertEqual([call.args[3] for call in verify.call_args_list], ["one", "two"])
+
+    def test_full_mode_cannot_select_only_one_repo_or_historical_revision(self):
+        for repository, sha in (("english", ""), ("all", self.api.hist[0])):
+            with self.subTest(repository=repository, sha=sha):
+                self.env.update(CI_MODE="full", SOURCE_REPOSITORY=repository, SOURCE_SHA=sha)
+                with self.assertRaisesRegex(ci.Blocked, "Full verification requires all current"):
+                    self.execute(no_work=False)
 
     def test_current_missing_or_untrusted_evidence_executes_only_missing_suites(self):
         for evidence in ([], [status("one", pin="f" * 40)],
@@ -2609,13 +2629,13 @@ class WorkflowBoundaryTests(unittest.TestCase):
         caller = (ci.ROOT.parent / "workflows/python-quality.yml").read_text()
         self.assertIn("cron: '17 3 * * *'", workflow)
         self.assertEqual(workflow.count("cron:"), 1)
-        self.assertIn("options: [current, historical]", workflow)
+        self.assertIn("options: [current, full, historical]", workflow)
         self.assertIn("default: current", workflow)
         self.assertIn("github.event_name == 'workflow_dispatch' && inputs.mode || 'current'", workflow)
         self.assertIn("workflow_call:", workflow)
         self.assertIn("source_sha:", workflow)
-        self.assertIn("if: github.event_name == 'push'", caller)
-        self.assertIn("uses: ./.github/workflows/central-private-ci.yml", caller)
+        self.assertNotIn("uses: ./.github/workflows/central-private-ci.yml", caller)
+        self.assertNotIn("secrets.english", caller)
 
     def test_central_concurrency_serializes_only_the_shared_job_without_replacement(self):
         workflows = ci.ROOT.parent / "workflows"
