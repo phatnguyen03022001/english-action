@@ -61,6 +61,8 @@
       "curriculum_media_fix_pin": "36f5b1d66cfbab669a8a320b7176281f2a312f6a",
       "curriculum_contract_fix_from": "121438452b123437ec17f3705f8e355f692ecc56",
       "curriculum_contract_fix_pin": "428c19e6afefbe9dd6a6c61331ce440b1971982c",
+      "curriculum_image_semantic_from": "0eec4a828ede548cdd103d17faf67d581ac25d00",
+      "curriculum_image_semantic_pin": "3ec89cd093f296fea8243b7a294a835056b3af64",
       "historical_pins": [
         ["4e72321f5ab6b96f621925a8195ac69a550cfe6b", "c36ba2180346bdb7475154820332c5d04b941456"],
         ["830beabc80e7c5c7fda05c6b3ec673cf89ad0e76", "dbc99e56ec3e415629313c0d151db88bb58f9a20"],
