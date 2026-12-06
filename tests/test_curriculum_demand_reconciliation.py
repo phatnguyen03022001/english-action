@@ -263,14 +263,16 @@ def _admit_independent_item(
     cid, *, recipe, branch, objective, pool, group_ref, member_id, deps,
     plan_sha, membership_digest, stimulus_family, solution_family,
     text="He ___ here.", phase="base", slot=0, exposed=False,
-    status="verified", outcome="ELIGIBLE", scope="GENUINE",
+    status="verified", outcome="ELIGIBLE", scope="GENUINE", blanks=None,
 ):
+    blanks_spec = blanks or {"gap": {"acceptedValues": ["is"]}}
     answer = ({"kind": "fill_blank", "mode": "typed", "normalization": "exact",
-               "ambiguity": "none", "blanks": {"gap": {"acceptedValues": ["is"]}}}
+               "ambiguity": "none", "blanks": blanks_spec}
               if branch == "fill_blank" else
               {"kind": "short_text", "mode": "typed", "normalization": "exact",
                "ambiguity": "none", "acceptedValues": ["viable"]})
-    solutions = {"gap": ["is"]} if branch == "fill_blank" else ["viable"]
+    solutions = ({k: v["acceptedValues"] for k, v in blanks_spec.items()}
+                 if branch == "fill_blank" else ["viable"])
     core = {
         "recipeCode": recipe, "revision": 1,
         "objectiveRefs": [{"productRef": {"sourceCommit": "1" * 40}}],
@@ -368,6 +370,15 @@ class CurriculumDemandReconciliationTests(unittest.TestCase):
     def _mdigest(self, group_ref, support_ref):
         return _hash({group_ref: self.memberships[group_ref], support_ref: self.memberships[support_ref]})
 
+    def _verify_ev(self, *, kind, evidence, scope, **kwargs):
+        if kind == "component_assessment":
+            return (_hash(kwargs["claim"]) == evidence.get("claimDigest")
+                    and evidence.get("scope") == scope)
+        if kind == "transfer_evidence":
+            return (_hash(kwargs["claim"]) == evidence.get("claimDigest")
+                    and evidence.get("scope") == scope)
+        return False
+
     def test_adoption_binding_and_tamper_rejection(self):
         self.assertEqual(self.targets.adopted_product_revision, self.env["adopted_prod"])
         bad_docs = dict(self.env["adopted_docs"])
@@ -408,11 +419,15 @@ class CurriculumDemandReconciliationTests(unittest.TestCase):
         )
         claims = [{"claimId": "c1", "pool": pool, "objective": "A1/N2",
                    "components": [{"componentId": "comp1", "groupRef": "A1/N2:N2-06:g01", "memberId": self.d1["id"]}]}]
+        evs = [self._comp_ev(x, objective="A1/N2", recipe="N2-06", branch="fill_blank",
+                             group_ref="A1/N2:N2-06:g01", member=self.d1, support_ref="A1/N2:N2-06:g03",
+                             response_target={"kind": "blank", "blankId": "gap"})
+               for x in (f1, f1_shared, f2)]
 
         one = foundation_text.reconcile_curriculum_targets(
             self.targets, memberships=self.memberships, ledger=self.ledger,
             inventory=[f1], inventory_scope="GENUINE", verify_inventory=lambda **kw: True,
-            attainment_claims=claims,
+            attainment_claims=claims, semantic_evidence=evs[:1], verify_semantic_evidence=self._verify_ev,
         )["policyReconciliation"]["mc02DeterministicAttainment"]["claims"][0]
         self.assertFalse(one["a2fMinimumSatisfied"])
         self.assertEqual(one["components"][0]["distinctIndependentFamilies"], 1)
@@ -420,7 +435,7 @@ class CurriculumDemandReconciliationTests(unittest.TestCase):
         shared = foundation_text.reconcile_curriculum_targets(
             self.targets, memberships=self.memberships, ledger=self.ledger,
             inventory=[f1, f1_shared], inventory_scope="GENUINE", verify_inventory=lambda **kw: True,
-            attainment_claims=claims,
+            attainment_claims=claims, semantic_evidence=evs[:2], verify_semantic_evidence=self._verify_ev,
         )["policyReconciliation"]["mc02DeterministicAttainment"]["claims"][0]
         self.assertFalse(shared["a2fMinimumSatisfied"])
         self.assertEqual(shared["components"][0]["distinctIndependentFamilies"], 1)
@@ -428,7 +443,7 @@ class CurriculumDemandReconciliationTests(unittest.TestCase):
         two = foundation_text.reconcile_curriculum_targets(
             self.targets, memberships=self.memberships, ledger=self.ledger,
             inventory=[f1, f2], inventory_scope="GENUINE", verify_inventory=lambda **kw: True,
-            attainment_claims=claims,
+            attainment_claims=claims, semantic_evidence=[evs[0], evs[2]], verify_semantic_evidence=self._verify_ev,
         )["policyReconciliation"]["mc02DeterministicAttainment"]["claims"][0]
         self.assertTrue(two["a2fMinimumSatisfied"])
         self.assertTrue(two["a2fIsNecessaryMinimumNotAutomaticSufficiency"])
@@ -443,13 +458,33 @@ class CurriculumDemandReconciliationTests(unittest.TestCase):
             group_ref="A1/N2:N2-06:g01", member_id=self.d1["id"], deps=[self.d1, self.d2, self.d3],
             plan_sha=self.targets.plan_sha256, membership_digest=md1,
             stimulus_family="ps-1", solution_family="psol-1", text="He ___ and they ___.", slot=0,
+            blanks={"gap1": {"acceptedValues": ["is"]}, "gap2": {"acceptedValues": ["are"]}},
         )
         f2 = _admit_independent_item(
             "pack-2", recipe="N2-06", branch="fill_blank", objective="A1/N2", pool=pool,
             group_ref="A1/N2:N2-06:g01", member_id=self.d1["id"], deps=[self.d1, self.d2, self.d3],
             plan_sha=self.targets.plan_sha256, membership_digest=md1,
             stimulus_family="ps-2", solution_family="psol-2", text="She ___ and we ___.", slot=2,
+            blanks={"gap1": {"acceptedValues": ["is"]}, "gap2": {"acceptedValues": ["are"]}},
         )
+        pack_evs = [
+            self._comp_ev(f1, objective="A1/N2", recipe="N2-06", branch="fill_blank",
+                          group_ref="A1/N2:N2-06:g01", member=self.d1, support_ref="A1/N2:N2-06:g03",
+                          response_target={"kind": "blank", "blankId": "gap1"}),
+            self._comp_ev(f1, objective="A1/N2", recipe="N2-06", branch="fill_blank",
+                          group_ref="A1/N2:N2-06:g02", member=self.d2, support_ref="A1/N2:N2-06:g03",
+                          response_target={"kind": "blank", "blankId": "gap2"},
+                          operation="Assesses plural agreement in gap2.",
+                          criterion="Key 'are' requires plural subject agreement."),
+            self._comp_ev(f2, objective="A1/N2", recipe="N2-06", branch="fill_blank",
+                          group_ref="A1/N2:N2-06:g01", member=self.d1, support_ref="A1/N2:N2-06:g03",
+                          response_target={"kind": "blank", "blankId": "gap1"}),
+            self._comp_ev(f2, objective="A1/N2", recipe="N2-06", branch="fill_blank",
+                          group_ref="A1/N2:N2-06:g02", member=self.d2, support_ref="A1/N2:N2-06:g03",
+                          response_target={"kind": "blank", "blankId": "gap2"},
+                          operation="Assesses plural agreement in gap2.",
+                          criterion="Key 'are' requires plural subject agreement."),
+        ]
         packed_claim = [{
             "claimId": "packed", "pool": pool, "objective": "A1/N2",
             "components": [
@@ -466,6 +501,7 @@ class CurriculumDemandReconciliationTests(unittest.TestCase):
             self.targets, memberships=self.memberships, ledger=self.ledger,
             inventory=[f1, f2], inventory_scope="GENUINE", verify_inventory=lambda **kw: True,
             attainment_claims=packed_claim,
+            semantic_evidence=pack_evs, verify_semantic_evidence=self._verify_ev,
         )["policyReconciliation"]["mc02DeterministicAttainment"]["claims"][0]
         self.assertEqual(res["requiredClaimFamilies"], 2)
         self.assertEqual(res["exactFinalAdditionalFamilies"], 0)
@@ -535,6 +571,16 @@ class CurriculumDemandReconciliationTests(unittest.TestCase):
             plan_sha=self.targets.plan_sha256, membership_digest=md_n1,
             stimulus_family="n1s-fresh", solution_family="n1sol-fresh", text="Fresh reassessment.", slot=0,
         )
+        n1_evs = [
+            *(self._comp_ev(x, objective="B2/N1", recipe="N1-01", branch="short_text",
+                            group_ref="B2/N1:N1-01:g01", member=self.d_lex, support_ref="B2/N1:N1-01:g02",
+                            response_target={"kind": "short_text"})
+              for x in (n1_a, n1_b, n1_fresh)),
+            self._transfer_ev(n1_a, n1_b, objective="B2/N1", recipe="N1-01", branch="short_text",
+                              pool=pool_n1, changed_dimension="audience",
+                              baseline_condition="internal peer note",
+                              changed_condition="formal executive briefing"),
+        ]
         report = foundation_text.reconcile_curriculum_targets(
             self.targets, memberships=self.memberships, ledger=self.ledger,
             inventory=[n1_a, n1_b, n1_res, n1_fresh], inventory_scope="GENUINE",
@@ -552,6 +598,7 @@ class CurriculumDemandReconciliationTests(unittest.TestCase):
                 "purpose": "reassessment", "opportunities": 1, "remediationRef": "rem-1",
                 "reuseExposed": False, "rationale": "One fresh reassessment check after remediation.",
             }],
+            semantic_evidence=n1_evs, verify_semantic_evidence=self._verify_ev,
         )
         self.assertTrue(report["policyReconciliation"]["mc02DeterministicAttainment"]["claims"][0]["a2fMinimumSatisfied"])
         h_row = report["educationalHorizon"]["requests"][0]
@@ -592,6 +639,13 @@ class CurriculumDemandReconciliationTests(unittest.TestCase):
                 inventory=[c1_a, c1_b], inventory_scope=scope, verify_inventory=lambda **kw: True,
                 attainment_claims=[{"claimId": "d01-packed", "pool": pool, "objective": "A1/N2",
                                     "components": comps, "packingFamilies": packed}],
+                semantic_evidence=[
+                    self._comp_ev(x, objective="A1/N2", recipe="N2-06", branch="fill_blank",
+                                  group_ref="A1/N2:N2-06:g01", member=self.d1, support_ref="A1/N2:N2-06:g03",
+                                  response_target={"kind": "blank", "blankId": "gap"})
+                    for x in (c1_a, c1_b)
+                ],
+                verify_semantic_evidence=self._verify_ev,
             )["policyReconciliation"]["mc02DeterministicAttainment"]["claims"][0]
             self.assertEqual(rep["components"][0]["distinctIndependentFamilies"], 2)
             self.assertEqual(rep["components"][0]["missingIndependentFamilies"], 0)
@@ -612,27 +666,15 @@ class CurriculumDemandReconciliationTests(unittest.TestCase):
             group_ref="A1/N2:N2-06:g01", member_id=self.d1["id"], deps=[self.d1, self.d2, self.d3],
             plan_sha=self.targets.plan_sha256, membership_digest=md1,
             stimulus_family="pa-s", solution_family="pa-sol", text="He ___ and they ___.", slot=0,
+            blanks={"gap1": {"acceptedValues": ["is"]}, "gap2": {"acceptedValues": ["are"]}},
         )
         p_b = _admit_independent_item(
             "p-b", recipe="N2-06", branch="fill_blank", objective="A1/N2", pool=pool,
             group_ref="A1/N2:N2-06:g01", member_id=self.d1["id"], deps=[self.d1, self.d2, self.d3],
             plan_sha=self.targets.plan_sha256, membership_digest=md1,
             stimulus_family="pb-s", solution_family="pb-sol", text="She ___ and we ___.", slot=0,
+            blanks={"gap1": {"acceptedValues": ["is"]}, "gap2": {"acceptedValues": ["are"]}},
         )
-        rep_full = foundation_text.reconcile_curriculum_targets(
-            self.targets, memberships=self.memberships, ledger=self.ledger,
-            inventory=[p_a, p_b], inventory_scope="GENUINE", verify_inventory=lambda **kw: True,
-            attainment_claims=[{
-                "claimId": "packed-ok", "pool": pool, "objective": "A1/N2",
-                "components": comps, "packingFamilies": packed,
-                "stockComponentCoverage": {"p-a": ["c1", "c2"], "p-b": ["c1", "c2"]},
-            }],
-        )["policyReconciliation"]["mc02DeterministicAttainment"]["claims"][0]
-        self.assertTrue(rep_full["genuineA2FMinimumSatisfied"])
-        self.assertEqual(rep_full["requiredClaimFamilies"], 2)
-        self.assertEqual(rep_full["genuineRemainingShortage"], 0)
-
-        # Partial compatible stock scenarios under packed obligations:
         c1_only = _admit_independent_item(
             "c1-only", recipe="N2-06", branch="fill_blank", objective="A1/N2", pool=pool,
             group_ref="A1/N2:N2-06:g01", member_id=self.d1["id"], deps=[self.d1, self.d3],
@@ -645,44 +687,6 @@ class CurriculumDemandReconciliationTests(unittest.TestCase):
             plan_sha=self.targets.plan_sha256, membership_digest=md2,
             stimulus_family="c2o-s", solution_family="c2o-sol", text="They ___ there.", slot=1,
         )
-        # 1 C1+C2 + 1 C1-only -> C1 has 2, C2 has 1 -> 1 packed family short
-        rep_part1 = foundation_text.reconcile_curriculum_targets(
-            self.targets, memberships=self.memberships, ledger=self.ledger,
-            inventory=[p_a, c1_only], inventory_scope="GENUINE", verify_inventory=lambda **kw: True,
-            attainment_claims=[{
-                "claimId": "packed-part-1", "pool": pool, "objective": "A1/N2",
-                "components": comps, "packingFamilies": packed,
-                "stockComponentCoverage": {"p-a": ["c1", "c2"], "c1-only": ["c1"]},
-            }],
-        )["policyReconciliation"]["mc02DeterministicAttainment"]["claims"][0]
-        self.assertEqual(rep_part1["genuineRemainingShortage"], 1)
-        self.assertFalse(rep_part1["genuineA2FMinimumSatisfied"])
-
-        # 1 C1+C2 alone -> C1 missing 1, C2 missing 1 -> 1 packed family covers both remaining deficits
-        rep_part2 = foundation_text.reconcile_curriculum_targets(
-            self.targets, memberships=self.memberships, ledger=self.ledger,
-            inventory=[p_a], inventory_scope="GENUINE", verify_inventory=lambda **kw: True,
-            attainment_claims=[{
-                "claimId": "packed-part-2", "pool": pool, "objective": "A1/N2",
-                "components": comps, "packingFamilies": packed,
-                "stockComponentCoverage": {"p-a": ["c1", "c2"]},
-            }],
-        )["policyReconciliation"]["mc02DeterministicAttainment"]["claims"][0]
-        self.assertEqual(rep_part2["genuineRemainingShortage"], 1)
-
-        # 1 C1-only + 1 C2-only -> C1 missing 1, C2 missing 1 -> 1 remaining packed C1+C2 obligation short
-        rep_part3 = foundation_text.reconcile_curriculum_targets(
-            self.targets, memberships=self.memberships, ledger=self.ledger,
-            inventory=[c1_only, c2_only], inventory_scope="GENUINE", verify_inventory=lambda **kw: True,
-            attainment_claims=[{
-                "claimId": "packed-part-3", "pool": pool, "objective": "A1/N2",
-                "components": comps, "packingFamilies": packed,
-                "stockComponentCoverage": {"c1-only": ["c1"], "c2-only": ["c2"]},
-            }],
-        )["policyReconciliation"]["mc02DeterministicAttainment"]["claims"][0]
-        self.assertEqual(rep_part3["genuineRemainingShortage"], 1)
-
-        # Unpacked (packing=None) with excess C1-only families cannot reduce C2 deficit (shortage == 2)
         c1_extra1 = _admit_independent_item(
             "c1-e1", recipe="N2-06", branch="fill_blank", objective="A1/N2", pool=pool,
             group_ref="A1/N2:N2-06:g01", member_id=self.d1["id"], deps=[self.d1, self.d3],
@@ -695,31 +699,95 @@ class CurriculumDemandReconciliationTests(unittest.TestCase):
             plan_sha=self.targets.plan_sha256, membership_digest=md1,
             stimulus_family="e2-s", solution_family="e2-sol", text="Two ___.", slot=0,
         )
-        rep_unpacked_c1 = foundation_text.reconcile_curriculum_targets(
-            self.targets, memberships=self.memberships, ledger=self.ledger,
-            inventory=[c1_only, p_b], inventory_scope="GENUINE", verify_inventory=lambda **kw: True,
-            attainment_claims=[{
-                "claimId": "unpacked-c1-4", "pool": pool, "objective": "A1/N2", "components": comps,
-            }],
-        )
-        # Build with 4 distinct C1-only items:
         c1_0 = _admit_independent_item(
             "c1-0", recipe="N2-06", branch="fill_blank", objective="A1/N2", pool=pool,
             group_ref="A1/N2:N2-06:g01", member_id=self.d1["id"], deps=[self.d1, self.d3],
             plan_sha=self.targets.plan_sha256, membership_digest=md1,
             stimulus_family="u0-s", solution_family="u0-sol", text="Zero ___.", slot=0,
         )
+        d01_evs = [
+            *(self._comp_ev(x, objective="A1/N2", recipe="N2-06", branch="fill_blank",
+                            group_ref="A1/N2:N2-06:g01", member=self.d1, support_ref="A1/N2:N2-06:g03",
+                            response_target={"kind": "blank", "blankId": "gap1"})
+              for x in (p_a, p_b)),
+            *(self._comp_ev(x, objective="A1/N2", recipe="N2-06", branch="fill_blank",
+                            group_ref="A1/N2:N2-06:g02", member=self.d2, support_ref="A1/N2:N2-06:g03",
+                            response_target={"kind": "blank", "blankId": "gap2"},
+                            operation="Assesses plural agreement in gap2.",
+                            criterion="Key 'are' requires plural subject agreement.")
+              for x in (p_a, p_b)),
+            *(self._comp_ev(x, objective="A1/N2", recipe="N2-06", branch="fill_blank",
+                            group_ref="A1/N2:N2-06:g01", member=self.d1, support_ref="A1/N2:N2-06:g03",
+                            response_target={"kind": "blank", "blankId": "gap"})
+              for x in (c1_only, c1_extra1, c1_extra2, c1_0)),
+            self._comp_ev(c2_only, objective="A1/N2", recipe="N2-06", branch="fill_blank",
+                          group_ref="A1/N2:N2-06:g02", member=self.d2, support_ref="A1/N2:N2-06:g03",
+                          response_target={"kind": "blank", "blankId": "gap"},
+                          operation="Assesses plural agreement.",
+                          criterion="Key requires plural subject."),
+        ]
+        rep_full = foundation_text.reconcile_curriculum_targets(
+            self.targets, memberships=self.memberships, ledger=self.ledger,
+            inventory=[p_a, p_b], inventory_scope="GENUINE", verify_inventory=lambda **kw: True,
+            attainment_claims=[{
+                "claimId": "packed-ok", "pool": pool, "objective": "A1/N2",
+                "components": comps, "packingFamilies": packed,
+                "stockComponentCoverage": {"p-a": ["c1", "c2"], "p-b": ["c1", "c2"]},
+            }],
+            semantic_evidence=d01_evs, verify_semantic_evidence=self._verify_ev,
+        )["policyReconciliation"]["mc02DeterministicAttainment"]["claims"][0]
+        self.assertTrue(rep_full["genuineA2FMinimumSatisfied"])
+        self.assertEqual(rep_full["requiredClaimFamilies"], 2)
+        self.assertEqual(rep_full["genuineRemainingShortage"], 0)
+
+        rep_part1 = foundation_text.reconcile_curriculum_targets(
+            self.targets, memberships=self.memberships, ledger=self.ledger,
+            inventory=[p_a, c1_only], inventory_scope="GENUINE", verify_inventory=lambda **kw: True,
+            attainment_claims=[{
+                "claimId": "packed-part-1", "pool": pool, "objective": "A1/N2",
+                "components": comps, "packingFamilies": packed,
+                "stockComponentCoverage": {"p-a": ["c1", "c2"], "c1-only": ["c1"]},
+            }],
+            semantic_evidence=d01_evs, verify_semantic_evidence=self._verify_ev,
+        )["policyReconciliation"]["mc02DeterministicAttainment"]["claims"][0]
+        self.assertEqual(rep_part1["genuineRemainingShortage"], 1)
+        self.assertFalse(rep_part1["genuineA2FMinimumSatisfied"])
+
+        rep_part2 = foundation_text.reconcile_curriculum_targets(
+            self.targets, memberships=self.memberships, ledger=self.ledger,
+            inventory=[p_a], inventory_scope="GENUINE", verify_inventory=lambda **kw: True,
+            attainment_claims=[{
+                "claimId": "packed-part-2", "pool": pool, "objective": "A1/N2",
+                "components": comps, "packingFamilies": packed,
+                "stockComponentCoverage": {"p-a": ["c1", "c2"]},
+            }],
+            semantic_evidence=d01_evs, verify_semantic_evidence=self._verify_ev,
+        )["policyReconciliation"]["mc02DeterministicAttainment"]["claims"][0]
+        self.assertEqual(rep_part2["genuineRemainingShortage"], 1)
+
+        rep_part3 = foundation_text.reconcile_curriculum_targets(
+            self.targets, memberships=self.memberships, ledger=self.ledger,
+            inventory=[c1_only, c2_only], inventory_scope="GENUINE", verify_inventory=lambda **kw: True,
+            attainment_claims=[{
+                "claimId": "packed-part-3", "pool": pool, "objective": "A1/N2",
+                "components": comps, "packingFamilies": packed,
+                "stockComponentCoverage": {"c1-only": ["c1"], "c2-only": ["c2"]},
+            }],
+            semantic_evidence=d01_evs, verify_semantic_evidence=self._verify_ev,
+        )["policyReconciliation"]["mc02DeterministicAttainment"]["claims"][0]
+        self.assertEqual(rep_part3["genuineRemainingShortage"], 1)
+
         rep_unpacked_c1 = foundation_text.reconcile_curriculum_targets(
             self.targets, memberships=self.memberships, ledger=self.ledger,
             inventory=[c1_0, c1_only, c1_extra1, c1_extra2], inventory_scope="GENUINE",
             verify_inventory=lambda **kw: True,
             attainment_claims=[{"claimId": "unpacked-4c1", "pool": pool, "objective": "A1/N2", "components": comps}],
+            semantic_evidence=d01_evs, verify_semantic_evidence=self._verify_ev,
         )["policyReconciliation"]["mc02DeterministicAttainment"]["claims"][0]
         self.assertEqual(rep_unpacked_c1["genuineRemainingShortage"], 2)
         self.assertEqual(rep_unpacked_c1["components"][0]["distinctIndependentFamilies"], 2)
         self.assertEqual(rep_unpacked_c1["components"][1]["distinctIndependentFamilies"], 0)
 
-        # Unpacked claim with 2 verified multi-component C1+C2 families satisfies both without extra shortage
         rep_unpacked_multi = foundation_text.reconcile_curriculum_targets(
             self.targets, memberships=self.memberships, ledger=self.ledger,
             inventory=[p_a, p_b], inventory_scope="GENUINE", verify_inventory=lambda **kw: True,
@@ -727,6 +795,7 @@ class CurriculumDemandReconciliationTests(unittest.TestCase):
                 "claimId": "unpacked-multi", "pool": pool, "objective": "A1/N2", "components": comps,
                 "stockComponentCoverage": {"p-a": ["c1", "c2"], "p-b": ["c1", "c2"]},
             }],
+            semantic_evidence=d01_evs, verify_semantic_evidence=self._verify_ev,
         )["policyReconciliation"]["mc02DeterministicAttainment"]["claims"][0]
         self.assertEqual(rep_unpacked_multi["genuineRemainingShortage"], 0)
         self.assertTrue(rep_unpacked_multi["genuineA2FMinimumSatisfied"])
@@ -738,6 +807,11 @@ class CurriculumDemandReconciliationTests(unittest.TestCase):
             plan_sha=self.targets.plan_sha256, membership_digest=md2,
             stimulus_family="c2sh-s", solution_family="c1o-sol", text="Shared sol ___.", slot=1,
         )
+        c2_sh_ev = self._comp_ev(
+            c2_shared, objective="A1/N2", recipe="N2-06", branch="fill_blank",
+            group_ref="A1/N2:N2-06:g02", member=self.d2, support_ref="A1/N2:N2-06:g03",
+            response_target={"kind": "blank", "blankId": "gap"},
+        )
         rep_shared_cross = foundation_text.reconcile_curriculum_targets(
             self.targets, memberships=self.memberships, ledger=self.ledger,
             inventory=[c1_only, c2_shared], inventory_scope="GENUINE", verify_inventory=lambda **kw: True,
@@ -746,6 +820,7 @@ class CurriculumDemandReconciliationTests(unittest.TestCase):
                 "components": comps, "packingFamilies": packed,
                 "stockComponentCoverage": {"c1-only": ["c1"], "c2-shared": ["c2"]},
             }],
+            semantic_evidence=[*d01_evs, c2_sh_ev], verify_semantic_evidence=self._verify_ev,
         )["policyReconciliation"]["mc02DeterministicAttainment"]["claims"][0]
         self.assertEqual(rep_shared_cross["genuineRemainingShortage"], 2)
 
@@ -775,6 +850,13 @@ class CurriculumDemandReconciliationTests(unittest.TestCase):
                     "purpose": "reassessment", "opportunities": 1, "reuseExposed": False,
                     "rationale": "Exact D02 reassessment check.",
                 }],
+                semantic_evidence=[
+                    self._comp_ev(x, objective="A1/N2", recipe="N2-06", branch="fill_blank",
+                                  group_ref="A1/N2:N2-06:g01", member=self.d1, support_ref="A1/N2:N2-06:g03",
+                                  response_target={"kind": "blank", "blankId": "gap"})
+                    for x in (f1, f2)
+                ],
+                verify_semantic_evidence=self._verify_ev,
             )
             c_rep = rep["policyReconciliation"]["mc02DeterministicAttainment"]["claims"][0]
             h_row = rep["educationalHorizon"]["requests"][0]
@@ -805,6 +887,12 @@ class CurriculumDemandReconciliationTests(unittest.TestCase):
             plan_sha=self.targets.plan_sha256, membership_digest=md1,
             stimulus_family="g-s3", solution_family="g-sol3", text="Three ___.", slot=0,
         )
+        d02g_evs = [
+            self._comp_ev(x, objective="A1/N2", recipe="N2-06", branch="fill_blank",
+                          group_ref="A1/N2:N2-06:g01", member=self.d1, support_ref="A1/N2:N2-06:g03",
+                          response_target={"kind": "blank", "blankId": "gap"})
+            for x in (f1, f2, f3)
+        ]
         rep_3 = foundation_text.reconcile_curriculum_targets(
             self.targets, memberships=self.memberships, ledger=self.ledger,
             inventory=[f1, f2, f3], inventory_scope="GENUINE", verify_inventory=lambda **kw: True,
@@ -815,6 +903,7 @@ class CurriculumDemandReconciliationTests(unittest.TestCase):
                 "purpose": "reassessment", "opportunities": 1, "reuseExposed": False,
                 "rationale": "3rd family satisfies reassessment.",
             }],
+            semantic_evidence=d02g_evs, verify_semantic_evidence=self._verify_ev,
         )
         c_3 = rep_3["policyReconciliation"]["mc02DeterministicAttainment"]["claims"][0]
         h_3 = rep_3["educationalHorizon"]["requests"][0]
@@ -830,6 +919,11 @@ class CurriculumDemandReconciliationTests(unittest.TestCase):
             plan_sha=self.targets.plan_sha256, membership_digest=md1,
             stimulus_family="g-s4", solution_family="g-sol2", text="Four ___.", slot=0,
         )
+        f3_sh_ev = self._comp_ev(
+            f3_shared, objective="A1/N2", recipe="N2-06", branch="fill_blank",
+            group_ref="A1/N2:N2-06:g01", member=self.d1, support_ref="A1/N2:N2-06:g03",
+            response_target={"kind": "blank", "blankId": "gap"},
+        )
         rep_3_sh = foundation_text.reconcile_curriculum_targets(
             self.targets, memberships=self.memberships, ledger=self.ledger,
             inventory=[f1, f2, f3_shared], inventory_scope="GENUINE", verify_inventory=lambda **kw: True,
@@ -840,6 +934,7 @@ class CurriculumDemandReconciliationTests(unittest.TestCase):
                 "purpose": "reassessment", "opportunities": 1, "reuseExposed": False,
                 "rationale": "Shared exposure cannot satisfy reassessment.",
             }],
+            semantic_evidence=[*d02g_evs[:2], f3_sh_ev], verify_semantic_evidence=self._verify_ev,
         )
         self.assertEqual(rep_3_sh["educationalHorizon"]["requests"][0]["admittedFreshReuse"], 0)
         self.assertEqual(rep_3_sh["educationalHorizon"]["requests"][0]["missingFreshFamilies"], 1)
@@ -854,6 +949,7 @@ class CurriculumDemandReconciliationTests(unittest.TestCase):
                 {"claimId": "conc-2", "pool": pool, "objective": "A1/N2",
                  "components": [{"componentId": "c1", "groupRef": "A1/N2:N2-06:g01", "memberId": self.d1["id"]}]},
             ],
+            semantic_evidence=d02g_evs[:2], verify_semantic_evidence=self._verify_ev,
         )["policyReconciliation"]["mc02DeterministicAttainment"]["claims"]
         self.assertTrue(rep_concurrent[0]["genuineA2FMinimumSatisfied"])
         self.assertFalse(rep_concurrent[1]["genuineA2FMinimumSatisfied"])
@@ -871,6 +967,7 @@ class CurriculumDemandReconciliationTests(unittest.TestCase):
                 {"pool": pool, "groupRef": "A1/N2:N2-06:g01", "memberId": self.d1["id"],
                  "purpose": "delayed", "opportunities": 1, "delayWindowDays": 7, "rationale": "Delayed check."},
             ],
+            semantic_evidence=d02g_evs, verify_semantic_evidence=self._verify_ev,
         )
         self.assertEqual(rep_multi_h["educationalHorizon"]["requests"][0]["admittedFreshReuse"], 1)
         self.assertEqual(rep_multi_h["educationalHorizon"]["requests"][1]["admittedFreshReuse"], 0)
@@ -891,6 +988,16 @@ class CurriculumDemandReconciliationTests(unittest.TestCase):
             plan_sha=self.targets.plan_sha256, membership_digest=md_n1,
             stimulus_family="unrel-s", solution_family="unrel-sol", text="Unrelated briefing.", slot=0,
         )
+        n1_base_ev = self._comp_ev(
+            n1_base, objective="B2/N1", recipe="N1-01", branch="short_text",
+            group_ref="B2/N1:N1-01:g01", member=self.d_lex, support_ref="B2/N1:N1-01:g02",
+            response_target={"kind": "short_text"},
+        )
+        n1_ev = self._comp_ev(
+            n1_fresh, objective="B2/N1", recipe="N1-01", branch="short_text",
+            group_ref="B2/N1:N1-01:g01", member=self.d_lex, support_ref="B2/N1:N1-01:g02",
+            response_target={"kind": "short_text"},
+        )
         rep_unrel = foundation_text.reconcile_curriculum_targets(
             self.targets, memberships=self.memberships, ledger=self.ledger,
             inventory=[f1, f2, n1_base, n1_fresh], inventory_scope="GENUINE", verify_inventory=lambda **kw: True,
@@ -902,6 +1009,7 @@ class CurriculumDemandReconciliationTests(unittest.TestCase):
                 {"pool": pool_n1, "groupRef": "B2/N1:N1-01:g01", "memberId": self.d_lex["id"],
                  "purpose": "reassessment", "opportunities": 1, "reuseExposed": False, "rationale": "Separate pool has fresh."},
             ],
+            semantic_evidence=[*d02g_evs[:2], n1_base_ev, n1_ev], verify_semantic_evidence=self._verify_ev,
         )
         self.assertEqual(rep_unrel["educationalHorizon"]["requests"][0]["missingFreshFamilies"], 1)
         self.assertEqual(rep_unrel["educationalHorizon"]["requests"][1]["admittedFreshReuse"], 1)
@@ -933,3 +1041,399 @@ class CurriculumDemandReconciliationTests(unittest.TestCase):
         self.assertEqual(rep_res["educationalHorizon"]["additionalBaseFamilies"], 2)
         self.assertEqual(rep_res["educationalHorizon"]["additionalReserveFamilies"], 1)
         self.assertEqual(rep_res["educationalHorizon"]["conditionalTotalFamilySlots"], base_slots_total + 4 + 2 + 1)
+
+    def _comp_ev(self, admission, *, objective, recipe, branch, group_ref, member, support_ref,
+                 response_target, operation="Assesses target subject-verb agreement form.",
+                 criterion="Key 'is' requires third-person singular subject agreement.",
+                 reasoning="Subject noun phrase requires exact third-person singular copula.",
+                 scope=None, status="supported", **extra):
+        claim_info = foundation_text.component_assessment_claim(
+            admission["snapshot"],
+            objective=objective, recipe=recipe, branch=branch,
+            group_ref=group_ref, member=member,
+            membership_digest=self._mdigest(group_ref, support_ref),
+            elicited_operation=operation, response_target=response_target, criterion=criterion,
+        )
+        cid = admission["snapshot"]["draft"]["candidateId"]
+        return {
+            "kind": "component_assessment_review/v1",
+            "evidenceId": f"ev-comp:{cid}:{member['id']}:{status}",
+            "qaRunId": f"qa-comp:{cid}",
+            "reviewerId": "reviewer:independent-1",
+            "independence": "separate_run",
+            "status": status,
+            "uncertain": False,
+            "verifiedAt": "2020-01-02T00:00:00Z",
+            "scope": scope or admission["scope"],
+            "candidateId": cid,
+            "objective": objective,
+            "recipe": recipe,
+            "branch": branch,
+            "groupRef": group_ref,
+            "memberId": member["id"],
+            "membershipDigest": self._mdigest(group_ref, support_ref),
+            "elicitedOperation": operation,
+            "responseTarget": response_target,
+            "criterion": criterion,
+            "reasoning": reasoning,
+            "claimDigest": claim_info["claimDigest"],
+            **extra,
+        }
+
+    def _transfer_ev(self, baseline, changed, *, objective, recipe, branch, pool,
+                     changed_dimension, baseline_condition, changed_condition,
+                     adaptation_summary="Shifts from internal engineering memo to formal client advisory stakes.",
+                     reasoning="Changed register and audience constraints require distinct communicative framing.",
+                     scope=None, status="supported", genuine=True, **extra):
+        claim_info = foundation_text.transfer_evidence_claim(
+            baseline["snapshot"], changed["snapshot"],
+            objective=objective, recipe=recipe, branch=branch, pool=pool,
+            changed_dimension=changed_dimension, baseline_condition=baseline_condition,
+            changed_condition=changed_condition, adaptation_summary=adaptation_summary,
+        )
+        b_id = baseline["snapshot"]["draft"]["candidateId"]
+        c_id = changed["snapshot"]["draft"]["candidateId"]
+        return {
+            "kind": "transfer_review/v1",
+            "evidenceId": f"ev-tr:{b_id}:{c_id}",
+            "qaRunId": f"qa-tr:{b_id}:{c_id}",
+            "reviewerId": "reviewer:transfer-1",
+            "independence": "separate_run",
+            "status": status,
+            "uncertain": False,
+            "verifiedAt": "2020-01-02T00:00:00Z",
+            "scope": scope or changed["scope"],
+            "objective": objective,
+            "recipe": recipe,
+            "branch": branch,
+            "pool": pool,
+            "baselineCandidateId": b_id,
+            "changedCandidateId": c_id,
+            "changedDimension": changed_dimension,
+            "superficialTopicSubstitution": False,
+            "baselineCondition": baseline_condition,
+            "changedCondition": changed_condition,
+            "genuineAdaptationEstablished": genuine,
+            "adaptationSummary": adaptation_summary,
+            "reasoning": reasoning,
+            "claimDigest": claim_info["claimDigest"],
+            **extra,
+        }
+
+    def test_d03_component_assessment_requires_authenticated_response_key_evidence(self):
+        pool = "A1/N2:N2-06:fill_blank:independent"
+        md1 = self._mdigest("A1/N2:N2-06:g01", "A1/N2:N2-06:g03")
+        f_boy = _admit_independent_item(
+            "d03-boy", recipe="N2-06", branch="fill_blank", objective="A1/N2", pool=pool,
+            group_ref="A1/N2:N2-06:g01", member_id=self.d1["id"], deps=[self.d1, self.d2, self.d3],
+            plan_sha=self.targets.plan_sha256, membership_digest=md1,
+            stimulus_family="d03-s1", solution_family="d03-sol1",
+            text="The boy ___ at school.", slot=0, scope="TEST_ONLY",
+        )
+        f_girl = _admit_independent_item(
+            "d03-girl", recipe="N2-06", branch="fill_blank", objective="A1/N2", pool=pool,
+            group_ref="A1/N2:N2-06:g01", member_id=self.d1["id"], deps=[self.d1, self.d2, self.d3],
+            plan_sha=self.targets.plan_sha256, membership_digest=md1,
+            stimulus_family="d03-s2", solution_family="d03-sol2",
+            text="The girl ___ at home.", slot=0, scope="TEST_ONLY",
+        )
+        ev_boy_sing = self._comp_ev(
+            f_boy, objective="A1/N2", recipe="N2-06", branch="fill_blank",
+            group_ref="A1/N2:N2-06:g01", member=self.d1, support_ref="A1/N2:N2-06:g03",
+            response_target={"kind": "blank", "blankId": "gap"},
+        )
+        ev_girl_sing = self._comp_ev(
+            f_girl, objective="A1/N2", recipe="N2-06", branch="fill_blank",
+            group_ref="A1/N2:N2-06:g01", member=self.d1, support_ref="A1/N2:N2-06:g03",
+            response_target={"kind": "blank", "blankId": "gap"},
+        )
+        claims = [{
+            "claimId": "d03-packed", "pool": pool, "objective": "A1/N2",
+            "components": [
+                {"componentId": "singular", "groupRef": "A1/N2:N2-06:g01", "memberId": self.d1["id"]},
+                {"componentId": "plural", "groupRef": "A1/N2:N2-06:g02", "memberId": self.d2["id"]},
+            ],
+            "packingFamilies": [
+                {"packingId": "p1", "componentIds": ["singular", "plural"]},
+                {"packingId": "p2", "componentIds": ["singular", "plural"]},
+            ],
+            "stockComponentCoverage": {"d03-boy": ["singular", "plural"], "d03-girl": ["singular", "plural"]},
+        }]
+        rep = foundation_text.reconcile_curriculum_targets(
+            self.targets, memberships=self.memberships, ledger=self.ledger,
+            inventory=[f_boy, f_girl], inventory_scope="TEST_ONLY", verify_inventory=lambda **kw: True,
+            attainment_claims=claims,
+            semantic_evidence=[ev_boy_sing, ev_girl_sing],
+            verify_semantic_evidence=self._verify_ev,
+        )["policyReconciliation"]["mc02DeterministicAttainment"]["claims"][0]
+        self.assertEqual(rep["components"][0]["distinctIndependentFamilies"], 2)
+        self.assertEqual(rep["components"][1]["distinctIndependentFamilies"], 0)
+        self.assertEqual(rep["simulatedRemainingShortage"], 2)
+        self.assertFalse(rep["simulatedA2FMinimumSatisfied"])
+
+        # Ordinary single-component attribution without semantic_evidence cannot credit
+        rep_no_ev = foundation_text.reconcile_curriculum_targets(
+            self.targets, memberships=self.memberships, ledger=self.ledger,
+            inventory=[f_boy, f_girl], inventory_scope="TEST_ONLY", verify_inventory=lambda **kw: True,
+            attainment_claims=[{
+                "claimId": "ord-no-ev", "pool": pool, "objective": "A1/N2",
+                "components": [{"componentId": "singular", "groupRef": "A1/N2:N2-06:g01", "memberId": self.d1["id"]}],
+            }],
+        )["policyReconciliation"]["mc02DeterministicAttainment"]["claims"][0]
+        self.assertEqual(rep_no_ev["components"][0]["distinctIndependentFamilies"], 0)
+        self.assertEqual(rep_no_ev["simulatedRemainingShortage"], 2)
+
+        # Genuine 2-blank multi-component exercise credits exact reviewed components only
+        multi_1 = _admit_independent_item(
+            "d03-m1", recipe="N2-06", branch="fill_blank", objective="A1/N2", pool=pool,
+            group_ref="A1/N2:N2-06:g01", member_id=self.d1["id"], deps=[self.d1, self.d2, self.d3],
+            plan_sha=self.targets.plan_sha256, membership_digest=md1,
+            stimulus_family="m1-s", solution_family="m1-sol",
+            text="He ___ and they ___.", slot=0, scope="TEST_ONLY",
+            blanks={"gap1": {"acceptedValues": ["is"]}, "gap2": {"acceptedValues": ["are"]}},
+        )
+        multi_2 = _admit_independent_item(
+            "d03-m2", recipe="N2-06", branch="fill_blank", objective="A1/N2", pool=pool,
+            group_ref="A1/N2:N2-06:g01", member_id=self.d1["id"], deps=[self.d1, self.d2, self.d3],
+            plan_sha=self.targets.plan_sha256, membership_digest=md1,
+            stimulus_family="m2-s", solution_family="m2-sol",
+            text="She ___ and we ___.", slot=0, scope="TEST_ONLY",
+            blanks={"gap1": {"acceptedValues": ["is"]}, "gap2": {"acceptedValues": ["are"]}},
+        )
+        evs_multi = [
+            self._comp_ev(multi_1, objective="A1/N2", recipe="N2-06", branch="fill_blank",
+                          group_ref="A1/N2:N2-06:g01", member=self.d1, support_ref="A1/N2:N2-06:g03",
+                          response_target={"kind": "blank", "blankId": "gap1"}),
+            self._comp_ev(multi_1, objective="A1/N2", recipe="N2-06", branch="fill_blank",
+                          group_ref="A1/N2:N2-06:g02", member=self.d2, support_ref="A1/N2:N2-06:g03",
+                          response_target={"kind": "blank", "blankId": "gap2"},
+                          operation="Assesses plural agreement in gap2.",
+                          criterion="Key 'are' requires plural subject agreement."),
+            self._comp_ev(multi_2, objective="A1/N2", recipe="N2-06", branch="fill_blank",
+                          group_ref="A1/N2:N2-06:g01", member=self.d1, support_ref="A1/N2:N2-06:g03",
+                          response_target={"kind": "blank", "blankId": "gap1"}),
+            self._comp_ev(multi_2, objective="A1/N2", recipe="N2-06", branch="fill_blank",
+                          group_ref="A1/N2:N2-06:g02", member=self.d2, support_ref="A1/N2:N2-06:g03",
+                          response_target={"kind": "blank", "blankId": "gap2"},
+                          operation="Assesses plural agreement in gap2.",
+                          criterion="Key 'are' requires plural subject agreement."),
+        ]
+        rep_multi = foundation_text.reconcile_curriculum_targets(
+            self.targets, memberships=self.memberships, ledger=self.ledger,
+            inventory=[multi_1, multi_2], inventory_scope="TEST_ONLY", verify_inventory=lambda **kw: True,
+            attainment_claims=[{
+                "claimId": "d03-multi-ok", "pool": pool, "objective": "A1/N2",
+                "components": [
+                    {"componentId": "singular", "groupRef": "A1/N2:N2-06:g01", "memberId": self.d1["id"]},
+                    {"componentId": "plural", "groupRef": "A1/N2:N2-06:g02", "memberId": self.d2["id"]},
+                ],
+                "packingFamilies": [
+                    {"packingId": "p1", "componentIds": ["singular", "plural"]},
+                    {"packingId": "p2", "componentIds": ["singular", "plural"]},
+                ],
+                "stockComponentCoverage": {"d03-m1": ["singular", "plural"], "d03-m2": ["singular", "plural"]},
+            }],
+            semantic_evidence=evs_multi, verify_semantic_evidence=self._verify_ev,
+        )["policyReconciliation"]["mc02DeterministicAttainment"]["claims"][0]
+        self.assertEqual(rep_multi["simulatedRemainingShortage"], 0)
+        self.assertTrue(rep_multi["simulatedA2FMinimumSatisfied"])
+
+        # Rejected, revoked, rubber-stamp, and unauthenticated semantic evidence fail closed without poisoning intact items
+        ev_rejected = self._comp_ev(
+            f_boy, objective="A1/N2", recipe="N2-06", branch="fill_blank",
+            group_ref="A1/N2:N2-06:g01", member=self.d1, support_ref="A1/N2:N2-06:g03",
+            response_target={"kind": "blank", "blankId": "gap"}, status="rejected",
+        )
+        ev_revoked = {**ev_girl_sing, "revokedAt": "2020-02-01T00:00:00Z"}
+        ev_stamp = {**ev_boy_sing, "reasoning": "pass"}
+        rep_bad = foundation_text.reconcile_curriculum_targets(
+            self.targets, memberships=self.memberships, ledger=self.ledger,
+            inventory=[f_boy, f_girl], inventory_scope="TEST_ONLY", verify_inventory=lambda **kw: True,
+            attainment_claims=[{
+                "claimId": "d03-bad", "pool": pool, "objective": "A1/N2",
+                "components": [{"componentId": "singular", "groupRef": "A1/N2:N2-06:g01", "memberId": self.d1["id"]}],
+            }],
+            semantic_evidence=[ev_rejected, ev_revoked, ev_stamp],
+            verify_semantic_evidence=self._verify_ev,
+        )["policyReconciliation"]["mc02DeterministicAttainment"]["claims"][0]
+        self.assertEqual(rep_bad["components"][0]["distinctIndependentFamilies"], 0)
+
+        # Unauthenticated callback fails closed even with well-formed digest
+        rep_unauth = foundation_text.reconcile_curriculum_targets(
+            self.targets, memberships=self.memberships, ledger=self.ledger,
+            inventory=[f_boy, f_girl], inventory_scope="TEST_ONLY", verify_inventory=lambda **kw: True,
+            attainment_claims=[{
+                "claimId": "d03-unauth", "pool": pool, "objective": "A1/N2",
+                "components": [{"componentId": "singular", "groupRef": "A1/N2:N2-06:g01", "memberId": self.d1["id"]}],
+            }],
+            semantic_evidence=[ev_boy_sing, ev_girl_sing],
+            verify_semantic_evidence=lambda **kw: False,
+        )["policyReconciliation"]["mc02DeterministicAttainment"]["claims"][0]
+        self.assertEqual(rep_unauth["components"][0]["distinctIndependentFamilies"], 0)
+
+        # Mutating candidate answer key, source text, or membership invalidates existing claimDigest
+        mutated_memberships = deepcopy(self.memberships)
+        mutated_memberships["A1/N2:N2-06:g01"]["selectionRationale"] = "mutated rationale"
+        mut_md = _hash({"A1/N2:N2-06:g01": mutated_memberships["A1/N2:N2-06:g01"],
+                        "A1/N2:N2-06:g03": mutated_memberships["A1/N2:N2-06:g03"]})
+        f_boy_mut = _admit_independent_item(
+            "d03-boy", recipe="N2-06", branch="fill_blank", objective="A1/N2", pool=pool,
+            group_ref="A1/N2:N2-06:g01", member_id=self.d1["id"], deps=[self.d1, self.d2, self.d3],
+            plan_sha=self.targets.plan_sha256, membership_digest=mut_md,
+            stimulus_family="d03-s1", solution_family="d03-sol1",
+            text="The boy ___ near school.", slot=0, scope="TEST_ONLY",
+        )
+        rep_stale = foundation_text.reconcile_curriculum_targets(
+            self.targets, memberships=mutated_memberships, ledger=self.ledger,
+            inventory=[f_boy_mut], inventory_scope="TEST_ONLY", verify_inventory=lambda **kw: True,
+            attainment_claims=[{
+                "claimId": "d03-stale", "pool": pool, "objective": "A1/N2",
+                "components": [{"componentId": "singular", "groupRef": "A1/N2:N2-06:g01", "memberId": self.d1["id"]}],
+            }],
+            semantic_evidence=[ev_boy_sing],
+            verify_semantic_evidence=self._verify_ev,
+        )["policyReconciliation"]["mc02DeterministicAttainment"]["claims"][0]
+        self.assertEqual(rep_stale["components"][0]["distinctIndependentFamilies"], 0)
+
+    def test_d04_transfer_requires_authenticated_evidence_and_allocated_capacity(self):
+        pool_n1 = "B2/N1:N1-01:short_text:independent"
+        md_n1 = self._mdigest("B2/N1:N1-01:g01", "B2/N1:N1-01:g02")
+        t1 = _admit_independent_item(
+            "d04-1", recipe="N1-01", branch="short_text", objective="B2/N1", pool=pool_n1,
+            group_ref="B2/N1:N1-01:g01", member_id=self.d_lex["id"], deps=[self.d_lex, self.d_lex_sup],
+            plan_sha=self.targets.plan_sha256, membership_digest=md_n1,
+            stimulus_family="d04-s1", solution_family="d04-sol1", text="Office topic cue.", slot=0, scope="TEST_ONLY",
+        )
+        t2 = _admit_independent_item(
+            "d04-2", recipe="N1-01", branch="short_text", objective="B2/N1", pool=pool_n1,
+            group_ref="B2/N1:N1-01:g01", member_id=self.d_lex["id"], deps=[self.d_lex, self.d_lex_sup],
+            plan_sha=self.targets.plan_sha256, membership_digest=md_n1,
+            stimulus_family="d04-s2", solution_family="d04-sol2", text="Hotel topic cue.", slot=0, scope="TEST_ONLY",
+        )
+        evs_comp = [
+            self._comp_ev(t1, objective="B2/N1", recipe="N1-01", branch="short_text",
+                          group_ref="B2/N1:N1-01:g01", member=self.d_lex, support_ref="B2/N1:N1-01:g02",
+                          response_target={"kind": "short_text"}),
+            self._comp_ev(t2, objective="B2/N1", recipe="N1-01", branch="short_text",
+                          group_ref="B2/N1:N1-01:g01", member=self.d_lex, support_ref="B2/N1:N1-01:g02",
+                          response_target={"kind": "short_text"}),
+        ]
+        # D04 reproducer: office/hotel declaration alone has no transfer review -> fails closed
+        rep = foundation_text.reconcile_curriculum_targets(
+            self.targets, memberships=self.memberships, ledger=self.ledger,
+            inventory=[t1, t2], inventory_scope="TEST_ONLY", verify_inventory=lambda **kw: True,
+            attainment_claims=[{
+                "claimId": "d04-office-hotel", "pool": pool_n1, "objective": "B2/N1",
+                "components": [{"componentId": "c1", "groupRef": "B2/N1:N1-01:g01", "memberId": self.d_lex["id"]}],
+                "transferCondition": {
+                    "changedDimension": "audience", "superficialTopicSubstitution": False,
+                    "baselineCondition": "office", "changedCondition": "hotel",
+                },
+            }],
+            semantic_evidence=evs_comp, verify_semantic_evidence=lambda **kw: True,
+        )["policyReconciliation"]["mc02DeterministicAttainment"]["claims"][0]
+        self.assertTrue(rep["transferProposalStructurallyValid"])
+        self.assertFalse(rep["transferConditionVerified"])
+        self.assertFalse(rep["simulatedTransferConditionVerified"])
+        self.assertFalse(rep["simulatedA2FMinimumSatisfied"])
+
+        # Verified transfer binding with the 2 allocated A2F families succeeds (no extra 3rd family needed)
+        tr_ev = self._transfer_ev(
+            t1, t2, objective="B2/N1", recipe="N1-01", branch="short_text", pool=pool_n1,
+            changed_dimension="audience", baseline_condition="internal peer note", changed_condition="executive advisory",
+        )
+        rep_ok = foundation_text.reconcile_curriculum_targets(
+            self.targets, memberships=self.memberships, ledger=self.ledger,
+            inventory=[t1, t2], inventory_scope="TEST_ONLY", verify_inventory=lambda **kw: True,
+            attainment_claims=[{
+                "claimId": "d04-verified", "pool": pool_n1, "objective": "B2/N1",
+                "components": [{"componentId": "c1", "groupRef": "B2/N1:N1-01:g01", "memberId": self.d_lex["id"]}],
+                "transferCondition": {
+                    "changedDimension": "audience", "superficialTopicSubstitution": False,
+                    "baselineCondition": "internal peer note", "changedCondition": "executive advisory",
+                },
+            }],
+            semantic_evidence=[*evs_comp, tr_ev], verify_semantic_evidence=self._verify_ev,
+        )["policyReconciliation"]["mc02DeterministicAttainment"]["claims"][0]
+        self.assertTrue(rep_ok["simulatedTransferConditionVerified"])
+        self.assertTrue(rep_ok["simulatedTransferCapacityVerified"])
+        self.assertFalse(rep_ok["genuineTransferConditionVerified"])
+        self.assertTrue(rep_ok["simulatedA2FMinimumSatisfied"])
+
+        # Transfer receipt bound to unrelated candidates / unallocated concurrent claim cannot verify transfer
+        t3 = _admit_independent_item(
+            "d04-3", recipe="N1-01", branch="short_text", objective="B2/N1", pool=pool_n1,
+            group_ref="B2/N1:N1-01:g01", member_id=self.d_lex["id"], deps=[self.d_lex, self.d_lex_sup],
+            plan_sha=self.targets.plan_sha256, membership_digest=md_n1,
+            stimulus_family="d04-s3", solution_family="d04-sol3", text="Fresh board presentation cue.", slot=0, scope="TEST_ONLY",
+        )
+        t3_ev = self._comp_ev(t3, objective="B2/N1", recipe="N1-01", branch="short_text",
+                              group_ref="B2/N1:N1-01:g01", member=self.d_lex, support_ref="B2/N1:N1-01:g02",
+                              response_target={"kind": "short_text"})
+        rep_conc_tr = foundation_text.reconcile_curriculum_targets(
+            self.targets, memberships=self.memberships, ledger=self.ledger,
+            inventory=[t1, t2], inventory_scope="TEST_ONLY", verify_inventory=lambda **kw: True,
+            attainment_claims=[
+                {"claimId": "tr-c1", "pool": pool_n1, "objective": "B2/N1",
+                 "components": [{"componentId": "c1", "groupRef": "B2/N1:N1-01:g01", "memberId": self.d_lex["id"]}],
+                 "transferCondition": {"changedDimension": "audience", "superficialTopicSubstitution": False,
+                                       "baselineCondition": "internal peer note", "changedCondition": "executive advisory"}},
+                {"claimId": "tr-c2", "pool": pool_n1, "objective": "B2/N1",
+                 "components": [{"componentId": "c1", "groupRef": "B2/N1:N1-01:g01", "memberId": self.d_lex["id"]}],
+                 "transferCondition": {"changedDimension": "audience", "superficialTopicSubstitution": False,
+                                       "baselineCondition": "internal peer note", "changedCondition": "executive advisory"}},
+            ],
+            semantic_evidence=[*evs_comp, tr_ev], verify_semantic_evidence=self._verify_ev,
+        )["policyReconciliation"]["mc02DeterministicAttainment"]["claims"]
+        self.assertTrue(rep_conc_tr[0]["simulatedTransferConditionVerified"])
+        self.assertFalse(rep_conc_tr[1]["simulatedTransferConditionVerified"])
+
+        # Horizon transfer request: fails closed without 3rd fresh family, succeeds with verified 3rd family
+        tr_h_ev = self._transfer_ev(
+            t1, t3, objective="B2/N1", recipe="N1-01", branch="short_text", pool=pool_n1,
+            changed_dimension="audience", baseline_condition="internal peer note", changed_condition="board presentation",
+        )
+        rep_h_miss = foundation_text.reconcile_curriculum_targets(
+            self.targets, memberships=self.memberships, ledger=self.ledger,
+            inventory=[t1, t2], inventory_scope="TEST_ONLY", verify_inventory=lambda **kw: True,
+            attainment_claims=[{
+                "claimId": "tr-main", "pool": pool_n1, "objective": "B2/N1",
+                "components": [{"componentId": "c1", "groupRef": "B2/N1:N1-01:g01", "memberId": self.d_lex["id"]}],
+                "transferCondition": {"changedDimension": "audience", "superficialTopicSubstitution": False,
+                                      "baselineCondition": "internal peer note", "changedCondition": "executive advisory"},
+            }],
+            educational_horizon=[{
+                "pool": pool_n1, "groupRef": "B2/N1:N1-01:g01", "memberId": self.d_lex["id"],
+                "purpose": "transfer", "opportunities": 1,
+                "transferCondition": {"changedDimension": "audience", "superficialTopicSubstitution": False,
+                                      "baselineCondition": "internal peer note", "changedCondition": "board presentation"},
+                "rationale": "Horizon transfer requires 3rd fresh family + verified evidence.",
+            }],
+            semantic_evidence=[*evs_comp, tr_ev], verify_semantic_evidence=self._verify_ev,
+        )
+        self.assertFalse(rep_h_miss["educationalHorizon"]["requests"][0]["simulatedTransferConditionVerified"])
+        self.assertEqual(rep_h_miss["educationalHorizon"]["requests"][0]["simulatedMissingFreshFamilies"], 1)
+
+        rep_h_ok = foundation_text.reconcile_curriculum_targets(
+            self.targets, memberships=self.memberships, ledger=self.ledger,
+            inventory=[t1, t2, t3], inventory_scope="TEST_ONLY", verify_inventory=lambda **kw: True,
+            attainment_claims=[{
+                "claimId": "tr-main", "pool": pool_n1, "objective": "B2/N1",
+                "components": [{"componentId": "c1", "groupRef": "B2/N1:N1-01:g01", "memberId": self.d_lex["id"]}],
+                "transferCondition": {"changedDimension": "audience", "superficialTopicSubstitution": False,
+                                      "baselineCondition": "internal peer note", "changedCondition": "executive advisory"},
+            }],
+            educational_horizon=[{
+                "pool": pool_n1, "groupRef": "B2/N1:N1-01:g01", "memberId": self.d_lex["id"],
+                "purpose": "transfer", "opportunities": 1,
+                "transferCondition": {"changedDimension": "audience", "superficialTopicSubstitution": False,
+                                      "baselineCondition": "internal peer note", "changedCondition": "board presentation"},
+                "rationale": "Horizon transfer satisfied by 3rd fresh reviewed family.",
+            }],
+            semantic_evidence=[*evs_comp, t3_ev, tr_ev, tr_h_ev], verify_semantic_evidence=self._verify_ev,
+        )
+        h_tr = rep_h_ok["educationalHorizon"]["requests"][0]
+        self.assertTrue(h_tr["simulatedTransferConditionVerified"])
+        self.assertEqual(h_tr["simulatedAdmittedFreshReuse"], 1)
+        self.assertEqual(h_tr["missingFreshFamilies"], 1)
+        self.assertEqual(h_tr["transferClassification"], "VERIFIED_CHANGED_COMMUNICATIVE_CONDITION")

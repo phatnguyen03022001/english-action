@@ -282,6 +282,13 @@ def revision_targets(target, history):
     if demand_accounting_fix_fields.intersection(target):
         if not demand_accounting_fix_fields.issubset(target) or not demand_reconciliation_fields.issubset(target):
             raise Blocked("Incomplete demand accounting correction adoption configuration")
+    semantic_evidence_fix_fields = {
+        "curriculum_semantic_evidence_fix_from",
+        "curriculum_semantic_evidence_fix_pin",
+    }
+    if semantic_evidence_fix_fields.intersection(target):
+        if not semantic_evidence_fix_fields.issubset(target) or not demand_accounting_fix_fields.issubset(target):
+            raise Blocked("Incomplete semantic evidence binding adoption configuration")
     if production_target_fields.intersection(target):
         if not production_target_fields.issubset(target) or not multimodal_fields.issubset(target):
             raise Blocked("Incomplete production target adoption configuration")
@@ -530,6 +537,14 @@ def revision_targets(target, history):
             raise Blocked("Demand accounting correction adoption SHA or pin invalid")
         for sha in history[history.index(boundary):]:
             result[sha] = {**result[sha], "pin": pin, "curriculum_demand_accounting_fix_active": True}
+    if semantic_evidence_fix_fields.issubset(target):
+        boundary = valid_sha(target["curriculum_semantic_evidence_fix_from"])
+        pin = valid_sha(target["curriculum_semantic_evidence_fix_pin"])
+        if (boundary not in history or history.index(boundary) <= history.index(target["curriculum_demand_accounting_fix_from"])
+                or pin == target["curriculum_demand_accounting_fix_pin"]):
+            raise Blocked("Semantic evidence binding adoption SHA or pin invalid")
+        for sha in history[history.index(boundary):]:
+            result[sha] = {**result[sha], "pin": pin, "curriculum_semantic_evidence_fix_active": True}
     return result
 
 
@@ -589,7 +604,7 @@ def historical_declared_pins(target, history, public_history):
     if not isinstance(boundaries, list) or not boundaries:
         raise Blocked("Invalid historical pin boundaries")
     pairs = list(boundaries)
-    for name in ("e02", "e03", "e04", "e05", "int02", "int01", "int03", "contract_gap", "eligibility", "text_foundation", "text_foundation_audit", "shared_quality", "full_catalog", "multimodal", "production_target", "curriculum_enforcement", "curriculum_media_fix", "curriculum_contract_fix", "curriculum_image_semantic", "curriculum_demand_reconciliation", "curriculum_demand_accounting_fix"):
+    for name in ("e02", "e03", "e04", "e05", "int02", "int01", "int03", "contract_gap", "eligibility", "text_foundation", "text_foundation_audit", "shared_quality", "full_catalog", "multimodal", "production_target", "curriculum_enforcement", "curriculum_media_fix", "curriculum_contract_fix", "curriculum_image_semantic", "curriculum_demand_reconciliation", "curriculum_demand_accounting_fix", "curriculum_semantic_evidence_fix"):
         if f"{name}_from" in target:
             pairs.append([target[f"{name}_from"], target.get(f"{name}_pin")])
     previous = -1
@@ -1070,7 +1085,7 @@ def verify(repo, sha, target, suite, token):
                             else 21 if args is e03_command or args is e04_command
                             else 23 if args is e05_command else 6 if args is int02_command
                             else 12 if args is int01_command else 18 if args is int03_command
-                            else 6 if args is eligibility_command else (76 if target.get("curriculum_demand_accounting_fix_active") else 69 if target.get("curriculum_demand_reconciliation_active") else 55 if target.get("curriculum_image_semantic_active") else 44 if target.get("curriculum_contract_fix_active") else 30 if target.get("curriculum_media_fix_active") else 23) if args is curriculum_command else None),
+                            else 6 if args is eligibility_command else (84 if target.get("curriculum_semantic_evidence_fix_active") else 76 if target.get("curriculum_demand_accounting_fix_active") else 69 if target.get("curriculum_demand_reconciliation_active") else 55 if target.get("curriculum_image_semantic_active") else 44 if target.get("curriculum_contract_fix_active") else 30 if target.get("curriculum_media_fix_active") else 23) if args is curriculum_command else None),
         ) for args in commands]
         if counts:
             print(json.dumps({"repository": f"{CONFIG['owner']}/{repo}",

@@ -243,12 +243,15 @@ simulated shortfalls only. No rendering or synthesis is performed.
 
 `bind_curriculum_targets` also accepts an optional Owner-adopted Product/Factory
 reconciliation artifact without altering immutable historical R02 replay.
-`reconcile_curriculum_targets`, `_educational_horizon`, `_reconcile_claims_and_horizon`
-and `attainment_claims` reconcile approved `MC-01–MC-04` (A2F >= 2 independent
-families per required deterministic component with exact component-coverage
-shortage and verified multi-component packing, coherent capacity consumption
-across base slots, concurrent A2F claims and educational horizon without
-double-counting, required transfer on `B2/N1`/`C1/N1`/`C2/K3`/`C2/T2`, open
-self-review separation and `+1` reassessment sensitivity) and `SR-01/02` (FSRS
-retrieval reuse without multiplying unique inventory demand), while keeping
-attainment, production and publication locks closed.
+`reconcile_curriculum_targets`, `_educational_horizon`, `_reconcile_claims_and_horizon`,
+`component_assessment_claim`, `transfer_evidence_claim` and `attainment_claims`
+reconcile approved `MC-01–MC-04` (A2F >= 2 independent families per required
+deterministic component with exact component-coverage shortage, verified
+multi-component packing and authenticated component-level response/key semantic
+evidence via `semantic_evidence` / `verify_semantic_evidence`, coherent capacity
+consumption across base slots, concurrent A2F claims and educational horizon
+without double-counting, authenticated changed-context transfer capacity on
+`B2/N1`/`C1/N1`/`C2/K3`/`C2/T2`, open self-review separation and `+1`
+reassessment sensitivity) and `SR-01/02` (FSRS retrieval reuse without
+multiplying unique inventory demand), while keeping attainment, production and
+publication locks closed.

@@ -881,6 +881,30 @@ class RecoveryTests(unittest.TestCase):
         with self.assertRaises(ci.Blocked):
             ci.revision_targets(invalid, history)
 
+        sem_fix_revision = "fedcba4321" * 4
+        history.append(sem_fix_revision)
+        self.target.update(curriculum_semantic_evidence_fix_from=sem_fix_revision,
+                           curriculum_semantic_evidence_fix_pin="d" * 40)
+        sem_fixed = ci.revision_targets(self.target, history)
+        self.assertEqual([sem_fixed[k]["pin"] for k in history[:-1]],
+                         [fixed[k]["pin"] for k in history[:-1]])
+        self.assertTrue(all(not sem_fixed[k].get("curriculum_semantic_evidence_fix_active", False)
+                            for k in history[:-1]))
+        self.assertEqual(sem_fixed[sem_fix_revision]["pin"], "d" * 40)
+        self.assertTrue(sem_fixed[sem_fix_revision]["curriculum_semantic_evidence_fix_active"])
+        declared = ci.historical_declared_pins(
+            {**self.target, "historical_pins": [[history[0], self.target["pin"]]]},
+            history, {v["pin"] for v in sem_fixed.values()})
+        self.assertEqual(declared, {k: v["pin"] for k, v in sem_fixed.items()})
+        for change in ({"curriculum_semantic_evidence_fix_from": acct_fix_revision},
+                       {"curriculum_semantic_evidence_fix_pin": "c" * 40}):
+            with self.assertRaises(ci.Blocked):
+                ci.revision_targets({**self.target, **change}, history)
+        invalid = dict(self.target)
+        invalid.pop("curriculum_semantic_evidence_fix_pin")
+        with self.assertRaises(ci.Blocked):
+            ci.revision_targets(invalid, history)
+
     def test_contract_gap_unverified_new_product_revision_blocks_execution(self):
         self.contract_gap_target()
         for product_history, expected in ((["b" * 40], "BLOCKED"),

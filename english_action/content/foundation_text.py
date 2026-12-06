@@ -2624,6 +2624,390 @@ def _project_independent_delta(pools, pool_context, delta_fn):
     }
 
 
+def _is_substantive_rationale(value):
+    return isinstance(value, str) and bool(value.strip()) and value.strip().lower() not in {
+        "pass", "passed", "ok", "supported", "correct", "yes", "true",
+    }
+
+
+def _foundation_content(draft):
+    core, answer_spec, *extras = draft["records"]
+    content = {"item": core, "answerSpec": answer_spec}
+    if "curriculumContract" in draft:
+        content["curriculumContract"] = deepcopy(draft["curriculumContract"])
+    shared = [record for record in extras if record.get("kind") == "stimulus"]
+    media = [record for record in extras if record.get("kind") in ("audio_source", "image_source")]
+    if shared:
+        content["sharedSources"] = shared
+    if media:
+        content["mediaSpecifications"] = media
+    shared_index = {(record["id"], record["revision"]): record["content"] for record in shared}
+    source_payload = [
+        src["content"] if src.get("binding") == "embedded"
+        else shared_index[src["ref"]["id"], src["ref"]["revision"]]
+        for src in core["sources"]
+    ]
+    return content, source_payload
+
+
+def _extract_response_target_key(branch, answer, response_target):
+    if (not isinstance(response_target, dict) or not isinstance(answer, dict)
+            or answer.get("reviewMode") == "self_review"
+            or branch in ("extended_text", "speech_response")
+            or answer.get("kind") != branch):
+        return None
+    kind = response_target.get("kind")
+    if branch == "fill_blank":
+        blank_id = response_target.get("blankId")
+        blanks = answer.get("blanks")
+        if kind != "blank" or not isinstance(blank_id, str) or not isinstance(blanks, dict) or blank_id not in blanks:
+            return None
+        payload = {
+            "branch": "fill_blank",
+            "blankId": blank_id,
+            "blankSpec": blanks[blank_id],
+            "mode": answer.get("mode"),
+            "normalization": answer.get("normalization"),
+            "ambiguity": answer.get("ambiguity"),
+        }
+        if "acceptedResponseSets" in answer:
+            payload["acceptedResponseSets"] = [
+                row.get(blank_id) for row in answer["acceptedResponseSets"]
+                if isinstance(row, dict) and blank_id in row
+            ]
+        return payload
+    if branch == "short_text":
+        if kind != "short_text":
+            return None
+        if "targetPart" in response_target and (
+                not isinstance(response_target["targetPart"], str)
+                or not response_target["targetPart"].strip()):
+            return None
+        payload = {
+            "branch": "short_text",
+            "acceptedValues": answer.get("acceptedValues"),
+            "mode": answer.get("mode"),
+            "normalization": answer.get("normalization"),
+            "spelling": answer.get("spelling"),
+        }
+        if "targetPart" in response_target:
+            payload["targetPart"] = response_target["targetPart"]
+        return payload
+    if branch == "choice":
+        options = answer.get("options", {})
+        if answer.get("mode") == "position_set":
+            pos_key = response_target.get("positionKey")
+            pos = next((p for p in answer.get("positions", []) if p.get("key") == pos_key), None)
+            if kind != "position" or pos is None:
+                return None
+            return {
+                "branch": "choice",
+                "mode": "position_set",
+                "positionSpec": pos,
+                "options": options,
+                "correctKeys": sorted(answer.get("correctKeys", [])),
+            }
+        keys = response_target.get("correctKeys", answer.get("correctKeys", []))
+        if (kind != "choice" or not isinstance(keys, list) or not keys
+                or not set(keys) <= set(answer.get("correctKeys", []))
+                or not set(keys) <= set(options)):
+            return None
+        return {
+            "branch": "choice",
+            "mode": answer.get("mode"),
+            "correctKeys": sorted(keys),
+            "options": options,
+        }
+    if branch == "matching_ordering":
+        rel_mode = answer.get("relationMode")
+        if rel_mode == "complete_order":
+            seq = answer.get("sequence", [])
+            if kind == "sequence_position":
+                idx = response_target.get("index")
+                if type(idx) is not int or not (0 <= idx < len(seq)):
+                    return None
+                return {
+                    "branch": "matching_ordering",
+                    "relationMode": rel_mode,
+                    "index": idx,
+                    "token": seq[idx],
+                    "sequence": seq,
+                    "alternativeSequences": answer.get("alternativeSequences", []),
+                }
+            if kind == "sequence_span":
+                start, end = response_target.get("start"), response_target.get("end")
+                if type(start) is not int or type(end) is not int or not (0 <= start <= end < len(seq)):
+                    return None
+                return {
+                    "branch": "matching_ordering",
+                    "relationMode": rel_mode,
+                    "start": start,
+                    "end": end,
+                    "span": seq[start:end + 1],
+                    "sequence": seq,
+                    "alternativeSequences": answer.get("alternativeSequences", []),
+                }
+            return None
+        if rel_mode == "pairing":
+            relations = answer.get("relations", [])
+            r_idx = response_target.get("relationIndex")
+            if kind != "relation" or type(r_idx) is not int or not (0 <= r_idx < len(relations)):
+                return None
+            return {
+                "branch": "matching_ordering",
+                "relationMode": rel_mode,
+                "relationIndex": r_idx,
+                "relation": relations[r_idx],
+            }
+    return None
+
+
+def component_assessment_claim(snapshot, *, objective, recipe, branch, group_ref, member,
+                               membership_digest, elicited_operation, response_target, criterion):
+    """Canonical claim digest binding an assessed component to a candidate's response & key."""
+    _require(isinstance(snapshot, dict) and isinstance(snapshot.get("draft"), dict),
+             "CURRICULUM_COMPONENT_CLAIM_INVALID")
+    draft = snapshot["draft"]
+    content, source_payload = _foundation_content(draft)
+    core = content["item"]
+    answer = content["answerSpec"]["answer"]
+    _require(draft.get("objective") == objective and draft.get("recipe") == recipe
+             and core["response"]["interactionKind"] == branch
+             and isinstance(member, dict) and isinstance(member.get("id"), str)
+             and isinstance(membership_digest, str) and bool(membership_digest.strip())
+             and _is_substantive_rationale(elicited_operation)
+             and _is_substantive_rationale(criterion),
+             "CURRICULUM_COMPONENT_CLAIM_INVALID")
+    key_payload = _extract_response_target_key(branch, answer, response_target)
+    _require(key_payload is not None, "CURRICULUM_COMPONENT_TARGET_INVALID")
+    payload = {
+        "schema": "component_assessment_attribution/v1",
+        "candidateId": draft["candidateId"],
+        "candidateRevision": draft["revision"],
+        "contentHash": _hash(content),
+        "snapshotDigest": draft["snapshotDigest"],
+        "factoryBindingDigest": _hash(snapshot),
+        "sourceContentDigest": _hash(source_payload),
+        "family": draft["family"],
+        "objective": objective,
+        "recipe": recipe,
+        "branch": branch,
+        "construct": draft["construct"],
+        "groupRef": group_ref,
+        "memberId": member["id"],
+        "memberRevision": member.get("revision", 1),
+        "memberRecordDigest": member.get("recordDigest"),
+        "membershipDigest": membership_digest,
+        "responseConditions": [core["response"]],
+        "responseTarget": response_target,
+        "answerKeyBinding": key_payload,
+        "elicitedOperation": elicited_operation.strip(),
+        "criterion": criterion.strip(),
+    }
+    return {"claim": payload, "claimDigest": _hash(payload)}
+
+
+def transfer_evidence_claim(baseline_snapshot, changed_snapshot, *, objective, recipe, branch,
+                            pool, changed_dimension, baseline_condition, changed_condition,
+                            adaptation_summary):
+    """Canonical claim digest binding baseline and changed-condition transfer candidates."""
+    _require(isinstance(baseline_snapshot, dict) and isinstance(changed_snapshot, dict)
+             and isinstance(baseline_snapshot.get("draft"), dict)
+             and isinstance(changed_snapshot.get("draft"), dict),
+             "CURRICULUM_TRANSFER_CLAIM_INVALID")
+    _validate_transfer_condition({
+        "changedDimension": changed_dimension,
+        "superficialTopicSubstitution": False,
+        "baselineCondition": baseline_condition,
+        "changedCondition": changed_condition,
+    })
+    _require(_is_substantive_rationale(adaptation_summary), "CURRICULUM_TRANSFER_CLAIM_INVALID")
+    b_draft, c_draft = baseline_snapshot["draft"], changed_snapshot["draft"]
+    _require(b_draft["candidateId"] != c_draft["candidateId"]
+             and b_draft.get("objective") == objective == c_draft.get("objective")
+             and b_draft.get("recipe") == recipe == c_draft.get("recipe")
+             and b_draft.get("construct") == c_draft.get("construct"),
+             "CURRICULUM_TRANSFER_CLAIM_CONSTRUCT_MISMATCH")
+    b_content, b_sources = _foundation_content(b_draft)
+    c_content, c_sources = _foundation_content(c_draft)
+    b_core, c_core = b_content["item"], c_content["item"]
+    _require(b_core["response"]["interactionKind"] == branch == c_core["response"]["interactionKind"],
+             "CURRICULUM_TRANSFER_CLAIM_CONSTRUCT_MISMATCH")
+    b_fam, c_fam = b_draft["family"], c_draft["family"]
+    _require(b_fam.get("stimulusFamily") != c_fam.get("stimulusFamily")
+             and b_fam.get("solutionFamily") != c_fam.get("solutionFamily"),
+             "CURRICULUM_TRANSFER_EXPOSURE_NOT_INDEPENDENT")
+    def _snap_binding(snap, draft, content, sources):
+        return {
+            "candidateId": draft["candidateId"],
+            "candidateRevision": draft["revision"],
+            "contentHash": _hash(content),
+            "snapshotDigest": draft["snapshotDigest"],
+            "factoryBindingDigest": _hash(snap),
+            "sourceContentDigest": _hash(sources),
+            "family": draft["family"],
+            "construct": draft["construct"],
+            "response": content["item"]["response"],
+            "answerKeyDigest": _hash(content["answerSpec"]["answer"]),
+        }
+    payload = {
+        "schema": "transfer_evidence_claim/v1",
+        "objective": objective,
+        "recipe": recipe,
+        "branch": branch,
+        "pool": pool,
+        "mc04TransferRequirement": _REQUIRED_TRANSFER_OBJECTIVES.get(objective),
+        "changedDimension": changed_dimension,
+        "baselineCondition": baseline_condition.strip(),
+        "changedCondition": changed_condition.strip(),
+        "adaptationSummary": adaptation_summary.strip(),
+        "baseline": _snap_binding(baseline_snapshot, b_draft, b_content, b_sources),
+        "changed": _snap_binding(changed_snapshot, c_draft, c_content, c_sources),
+    }
+    return {"claim": payload, "claimDigest": _hash(payload)}
+
+
+def _verify_component_assessment_evidence(cid, admission, *, objective, recipe, branch, group_ref,
+                                          member, membership_digest, semantic_evidence, scope,
+                                          verify_semantic_evidence, now):
+    from .eligibility import _fresh, _trusted
+    if not semantic_evidence:
+        return False, None, "CURRICULUM_COMPONENT_EVIDENCE_MISSING"
+    matching = [
+        ev for ev in semantic_evidence
+        if isinstance(ev, dict) and ev.get("kind") == "component_assessment_review/v1"
+        and ev.get("candidateId") == cid
+        and ev.get("groupRef") == group_ref
+        and ev.get("memberId") == member["id"]
+    ]
+    if not matching:
+        return False, None, "CURRICULUM_COMPONENT_EVIDENCE_MISSING"
+    snapshot = admission["snapshot"]
+    consumer = admission["assessment"]["consumerSnapshot"]
+    last_reason = "CURRICULUM_COMPONENT_EVIDENCE_STALE_OR_MISMATCH"
+    for ev in matching:
+        if (ev.get("revokedAt") or ev.get("disputed")
+                or ev.get("status") in ("rejected", "revoked", "disputed", "expired")):
+            return False, None, "CURRICULUM_COMPONENT_EVIDENCE_REJECTED_OR_STALE"
+        if ev.get("scope") != scope:
+            last_reason = "CURRICULUM_SEMANTIC_EVIDENCE_SCOPE_MISMATCH"
+            continue
+        if (ev.get("status") != "supported" or ev.get("uncertain") is not False
+                or ev.get("independence") != "separate_run"
+                or not all(isinstance(ev.get(k), str) and bool(ev[k].strip())
+                           for k in ("evidenceId", "qaRunId", "reviewerId"))
+                or not _fresh(ev, now)
+                or not _is_substantive_rationale(ev.get("reasoning"))
+                or not _is_substantive_rationale(ev.get("elicitedOperation"))
+                or not _is_substantive_rationale(ev.get("criterion"))
+                or ev.get("membershipDigest") != membership_digest
+                or ev.get("objective") != objective or ev.get("recipe") != recipe
+                or ev.get("branch") != branch):
+            last_reason = "CURRICULUM_COMPONENT_EVIDENCE_STALE_OR_MISMATCH"
+            continue
+        try:
+            expected = component_assessment_claim(
+                snapshot, objective=objective, recipe=recipe, branch=branch,
+                group_ref=group_ref, member=member, membership_digest=membership_digest,
+                elicited_operation=ev["elicitedOperation"],
+                response_target=ev.get("responseTarget"),
+                criterion=ev["criterion"],
+            )
+        except ValueError as exc:
+            last_reason = str(exc) if "TARGET" in str(exc) else "CURRICULUM_COMPONENT_EVIDENCE_STALE_OR_MISMATCH"
+            continue
+        if ev.get("claimDigest") != expected["claimDigest"]:
+            last_reason = "CURRICULUM_COMPONENT_EVIDENCE_STALE_OR_MISMATCH"
+            continue
+        if not _trusted(verify_semantic_evidence, kind="component_assessment",
+                        evidence=deepcopy(ev), claim=deepcopy(expected["claim"]),
+                        candidate=deepcopy(consumer), scope=scope):
+            last_reason = "CURRICULUM_SEMANTIC_EVIDENCE_UNAUTHENTICATED"
+            continue
+        return True, ev["evidenceId"], None
+    return False, None, last_reason
+
+
+def _verify_transfer_evidence_pairs(pool_name, objective, recipe, branch, condition, *,
+                                    eligible_cids, admitted, components_map, semantic_evidence,
+                                    scope, verify_semantic_evidence, now):
+    from .eligibility import _fresh, _trusted
+    if condition is None:
+        return [], ["CURRICULUM_TRANSFER_CONDITION_MISSING"]
+    if not semantic_evidence:
+        return [], ["CURRICULUM_TRANSFER_EVIDENCE_MISSING"]
+    norm_base = condition["baselineCondition"].strip().casefold()
+    norm_changed = condition["changedCondition"].strip().casefold()
+    matching = [
+        ev for ev in semantic_evidence
+        if isinstance(ev, dict) and ev.get("kind") == "transfer_review/v1"
+        and ev.get("pool") == pool_name
+        and ev.get("objective") == objective
+        and ev.get("recipe") == recipe
+        and ev.get("branch") == branch
+        and ev.get("changedDimension") == condition["changedDimension"]
+        and isinstance(ev.get("baselineCondition"), str)
+        and ev["baselineCondition"].strip().casefold() == norm_base
+        and isinstance(ev.get("changedCondition"), str)
+        and ev["changedCondition"].strip().casefold() == norm_changed
+    ]
+    if not matching:
+        return [], ["CURRICULUM_TRANSFER_EVIDENCE_MISSING"]
+    verified_pairs = []
+    diags = []
+    for ev in matching:
+        if (ev.get("revokedAt") or ev.get("disputed")
+                or ev.get("status") in ("rejected", "revoked", "disputed", "expired")):
+            diags.append("CURRICULUM_TRANSFER_EVIDENCE_REJECTED_OR_STALE")
+            continue
+        if ev.get("scope") != scope:
+            diags.append("CURRICULUM_TRANSFER_EVIDENCE_SCOPE_MISMATCH")
+            continue
+        if (ev.get("status") != "supported" or ev.get("uncertain") is not False
+                or ev.get("independence") != "separate_run"
+                or ev.get("genuineAdaptationEstablished") is not True
+                or ev.get("superficialTopicSubstitution") is not False
+                or not all(isinstance(ev.get(k), str) and bool(ev[k].strip())
+                           for k in ("evidenceId", "qaRunId", "reviewerId", "baselineCandidateId", "changedCandidateId"))
+                or not _fresh(ev, now)
+                or not _is_substantive_rationale(ev.get("reasoning"))
+                or not _is_substantive_rationale(ev.get("adaptationSummary"))):
+            diags.append("CURRICULUM_TRANSFER_EVIDENCE_STALE_OR_MISMATCH")
+            continue
+        b_cid, c_cid = ev["baselineCandidateId"], ev["changedCandidateId"]
+        if (b_cid not in admitted or c_cid not in admitted
+                or b_cid not in eligible_cids or c_cid not in eligible_cids
+                or components_map.get(b_cid) == components_map.get(c_cid)):
+            diags.append("CURRICULUM_TRANSFER_CAPACITY_NOT_ELIGIBLE")
+            continue
+        b_adm, _, _, _, _ = admitted[b_cid]
+        c_adm, _, _, _, _ = admitted[c_cid]
+        try:
+            expected = transfer_evidence_claim(
+                b_adm["snapshot"], c_adm["snapshot"],
+                objective=objective, recipe=recipe, branch=branch, pool=pool_name,
+                changed_dimension=condition["changedDimension"],
+                baseline_condition=condition["baselineCondition"],
+                changed_condition=condition["changedCondition"],
+                adaptation_summary=ev["adaptationSummary"],
+            )
+        except ValueError as exc:
+            diags.append(str(exc))
+            continue
+        if ev.get("claimDigest") != expected["claimDigest"]:
+            diags.append("CURRICULUM_TRANSFER_EVIDENCE_STALE_OR_MISMATCH")
+            continue
+        if not _trusted(verify_semantic_evidence, kind="transfer_evidence",
+                        evidence=deepcopy(ev), claim=deepcopy(expected["claim"]),
+                        baselineCandidate=deepcopy(b_adm["assessment"]["consumerSnapshot"]),
+                        changedCandidate=deepcopy(c_adm["assessment"]["consumerSnapshot"]),
+                        scope=scope):
+            diags.append("CURRICULUM_SEMANTIC_EVIDENCE_UNAUTHENTICATED")
+            continue
+        verified_pairs.append((b_cid, c_cid, ev["evidenceId"]))
+    return verified_pairs, sorted(set(diags))
+
+
 def _candidate_binds_component(deps, known, frozen, memberships, spec, group_ref, member_id):
     if group_ref not in frozen or member_id not in frozen[group_ref]:
         return False
@@ -2754,10 +3138,19 @@ def _validate_horizon_requests(requests, pools, frozen):
         row = {**request, "member": deepcopy(frozen[group][member]),
                "sourceMode": modes[0], "compatibleStock": "NOT_VERIFIED"}
         if purpose == "transfer":
-            verified = "transferCondition" in request
-            row["transferConditionVerified"] = verified
-            row["transferClassification"] = ("GENUINE_CHANGED_COMMUNICATIVE_CONDITION" if verified
+            proposal_valid = "transferCondition" in request
+            row["transferProposalStructurallyValid"] = proposal_valid
+            row["transferEvidenceAuthenticated"] = False
+            row["simulatedTransferEvidenceAuthenticated"] = False
+            row["transferCapacityVerified"] = False
+            row["simulatedTransferCapacityVerified"] = False
+            row["transferConditionVerified"] = False
+            row["genuineTransferConditionVerified"] = False
+            row["simulatedTransferConditionVerified"] = False
+            row["transferClassification"] = ("UNVERIFIED_TRANSFER_PROPOSAL" if proposal_valid
                                              else "UNSPECIFIED_CONDITION")
+            row["verifiedTransferEvidenceIds"] = []
+            row["transferDiagnostics"] = ([] if proposal_valid else ["CURRICULUM_TRANSFER_CONDITION_MISSING"])
         elif purpose == "delayed":
             row["exploratoryStudyWindowOnly"] = True
             row["isProductionRequirement"] = False
@@ -2863,13 +3256,14 @@ def _prepare_attainment_claim(claim, seen_claims, by_pool, pool_context, frozen)
 
     transfer_required = (entry["objective"] in _REQUIRED_TRANSFER_OBJECTIVES
                          or bool(claim.get("transferRequired")))
-    transfer_verified = None
-    if transfer_required:
-        if claim.get("transferCondition") is not None:
-            _validate_transfer_condition(claim["transferCondition"])
-            transfer_verified = True
+    transfer_condition = claim.get("transferCondition")
+    proposal_valid = None
+    if transfer_required or transfer_condition is not None:
+        if transfer_condition is not None:
+            _validate_transfer_condition(transfer_condition)
+            proposal_valid = True
         else:
-            transfer_verified = False
+            proposal_valid = False
 
     stock_cov = claim.get("stockComponentCoverage", {})
     _require(isinstance(stock_cov, dict), "CURRICULUM_ATTAINMENT_CLAIM_INVALID")
@@ -2878,15 +3272,20 @@ def _prepare_attainment_claim(claim, seen_claims, by_pool, pool_context, frozen)
         "objective": objective, "entry": entry, "spec": spec, "comps": comps,
         "comp_by_id": comp_by_id, "membership_resolved": membership_resolved,
         "packing": packing, "required_claim_families": required_claim_families,
-        "transfer_required": transfer_required, "transfer_verified": transfer_verified,
+        "transfer_required": transfer_required, "transfer_condition": transfer_condition,
+        "transfer_proposal_valid": proposal_valid,
         "stock_cov": stock_cov,
     }
 
 
 def _reconcile_claims_and_horizon(attainment_claims, educational_horizon, expanded_pools,
                                   pool_context, groups, memberships, frozen, base_total,
-                                  capacity_index):
+                                  capacity_index, *, semantic_evidence=(),
+                                  verify_semantic_evidence=None):
     """Coherently allocate compatible capacity across claims, A2F deficits, and horizon."""
+    from datetime import datetime, timezone
+
+    now = datetime.now(timezone.utc)
     by_pool = {p["pool"]: p for p in expanded_pools}
     scope = capacity_index["scope"]
     admitted = capacity_index["admitted"]
@@ -2935,52 +3334,103 @@ def _reconcile_claims_and_horizon(attainment_claims, educational_horizon, expand
     base_excluded = exposed_components | other_base_consumed
 
     # Compute verified compatible component coverage per candidate for each resolved claim.
+    # Both stockComponentCoverage and ordinary slot-based attribution enforce the same
+    # authenticated component-level semantic review boundary.
     claim_cov_by_cid = {}
+    claim_comp_ev_ids = {}
     claim_diagnostics = {}
+    claim_transfer_verified_pairs = {}
+    claim_transfer_diags = {}
     for idx, info in enumerate(prepared_claims):
         if not info["membership_resolved"]:
             claim_cov_by_cid[idx] = {}
+            claim_comp_ev_ids[idx] = {}
             claim_diagnostics[idx] = {}
+            claim_transfer_verified_pairs[idx] = []
+            claim_transfer_diags[idx] = (["CURRICULUM_MEMBERSHIP_UNRESOLVED"]
+                                         if info["transfer_required"] else [])
             continue
         pool_name = info["pool_name"]
         comp_by_id = info["comp_by_id"]
         spec = info["spec"]
+        entry = info["entry"]
         stock_cov = info["stock_cov"]
         base_slots = [s for _, s in slots_by_pool.get(pool_name, ()) if s["phase"] == "base"]
         all_base_cids = sorted({cid for slot in base_slots for cid in slot["eligibleFamilyIds"]})
         cov_by_cid = {}
+        ev_ids_by_cid_comp = {}
         stock_diags = {}
         for cid in all_base_cids:
             if cid not in admitted or components_map[cid] in base_excluded:
                 continue
-            admission, _, core, _, _ = admitted[cid]
-            draft = admission["snapshot"]["draft"]
+            adm = admitted[cid]
+            _, _, core, _, _ = adm
+            draft = adm[0]["snapshot"]["draft"]
             known = {b["ref"]["id"]: b for b in core["knowledgeBindings"]}
             deps = {d["id"]: d for d in draft["dependencies"]}
             if cid in stock_cov:
                 target_comps = stock_cov[cid]
-                if (not isinstance(target_comps, list) or not target_comps
-                        or not set(target_comps) <= set(comp_by_id)
-                        or not all(_candidate_binds_component(
-                            deps, known, frozen, memberships, spec,
-                            comp_by_id[cr]["groupRef"], comp_by_id[cr].get("memberId"))
-                            for cr in target_comps)):
+                if not isinstance(target_comps, list) or not target_comps or not set(target_comps) <= set(comp_by_id):
                     stock_diags[cid] = "CURRICULUM_A2F_STOCK_COMPONENT_MISMATCH"
                     continue
-                cov_by_cid[cid] = frozenset(target_comps)
+                requested_comps = sorted(set(target_comps))
             else:
-                matched = set()
+                requested_set = set()
                 for slot in base_slots:
                     if cid not in slot["eligibleFamilyIds"]:
                         continue
                     for c in info["comps"]:
                         if (slot["groupRef"] == c["groupRef"] and c.get("memberId") is not None
                                 and slot["compatibleMemberIds"].get(cid) == c["memberId"]):
-                            matched.add(c["componentId"])
-                if matched:
-                    cov_by_cid[cid] = frozenset(matched)
+                            requested_set.add(c["componentId"])
+                requested_comps = sorted(requested_set)
+            if not requested_comps:
+                continue
+
+            verified_comps = set()
+            comp_ev = {}
+            cid_diags = []
+            for cr in requested_comps:
+                g_ref = comp_by_id[cr]["groupRef"]
+                m_id = comp_by_id[cr]["memberId"]
+                if not _candidate_binds_component(deps, known, frozen, memberships, spec, g_ref, m_id):
+                    cid_diags.append(f"{cr}:CURRICULUM_A2F_STOCK_COMPONENT_MISMATCH")
+                    continue
+                md = _hash({r: memberships[r] for r in (g_ref, *spec["supportGroupRefs"])})
+                ok, ev_id, diag = _verify_component_assessment_evidence(
+                    cid, adm[0],
+                    objective=entry["objective"], recipe=entry["recipe"], branch=entry["branch"],
+                    group_ref=g_ref, member=frozen[g_ref][m_id], membership_digest=md,
+                    semantic_evidence=semantic_evidence, scope=scope,
+                    verify_semantic_evidence=verify_semantic_evidence, now=now,
+                )
+                if ok:
+                    verified_comps.add(cr)
+                    comp_ev[cr] = ev_id
+                else:
+                    cid_diags.append(f"{cr}:{diag}")
+            if verified_comps:
+                cov_by_cid[cid] = frozenset(verified_comps)
+                ev_ids_by_cid_comp[cid] = comp_ev
+            if cid_diags:
+                stock_diags[cid] = (cid_diags[0] if len(cid_diags) == 1 else cid_diags)
         claim_cov_by_cid[idx] = cov_by_cid
+        claim_comp_ev_ids[idx] = ev_ids_by_cid_comp
         claim_diagnostics[idx] = stock_diags
+
+        if info["transfer_required"] or info["transfer_condition"] is not None:
+            tr_pairs, tr_diags = _verify_transfer_evidence_pairs(
+                pool_name, entry["objective"], entry["recipe"], entry["branch"],
+                info["transfer_condition"], eligible_cids=set(cov_by_cid),
+                admitted=admitted, components_map=components_map,
+                semantic_evidence=semantic_evidence, scope=scope,
+                verify_semantic_evidence=verify_semantic_evidence, now=now,
+            )
+            claim_transfer_verified_pairs[idx] = tr_pairs
+            claim_transfer_diags[idx] = tr_diags
+        else:
+            claim_transfer_verified_pairs[idx] = []
+            claim_transfer_diags[idx] = []
 
     # Pass 1: allocate packed / multi-component A2F slots via REQ-09 allocate_demand
     # without over-booking or double-counting capacity across packed obligations.
@@ -3082,15 +3532,53 @@ def _reconcile_claims_and_horizon(attainment_claims, educational_horizon, expand
 
     horizon_elig = []
     horizon_slot_meta = {}
+    horizon_tr_pairs = {}
+    horizon_tr_diags = {}
     for h_idx, row in enumerate(horizon_rows):
-        fresh = []
-        for _, slot in slots_by_pool.get(row["pool"], ()):
+        pool_name = row["pool"]
+        h_entry, h_spec = pool_context[pool_name]
+        pool_unexposed_cids = set()
+        candidate_fresh = []
+        for _, slot in slots_by_pool.get(pool_name, ()):
             if slot["phase"] == "base" and slot["groupRef"] == row["groupRef"]:
                 for cid in slot["eligibleFamilyIds"]:
+                    if cid in admitted and components_map[cid] not in exposed_components:
+                        pool_unexposed_cids.add(cid)
                     if (slot["compatibleMemberIds"].get(cid) in (None, row["memberId"])
+                            and cid in admitted
                             and components_map[cid] not in base_excluded):
-                        fresh.append(cid)
-        elig = sorted(set(fresh))
+                        candidate_fresh.append(cid)
+            elif slot["phase"] == "base":
+                for cid in slot["eligibleFamilyIds"]:
+                    if cid in admitted and components_map[cid] not in exposed_components:
+                        pool_unexposed_cids.add(cid)
+        g_ref = row["groupRef"]
+        m_id = row["memberId"]
+        md = _hash({r: memberships[r] for r in (g_ref, *h_spec["supportGroupRefs"])})
+        fresh_verified = []
+        for cid in sorted(set(candidate_fresh)):
+            adm = admitted[cid]
+            ok, _, _ = _verify_component_assessment_evidence(
+                cid, adm[0],
+                objective=h_entry["objective"], recipe=h_entry["recipe"], branch=h_entry["branch"],
+                group_ref=g_ref, member=frozen[g_ref][m_id], membership_digest=md,
+                semantic_evidence=semantic_evidence, scope=scope,
+                verify_semantic_evidence=verify_semantic_evidence, now=now,
+            )
+            if ok:
+                fresh_verified.append(cid)
+        if row["purpose"] == "transfer":
+            tr_pairs, tr_diags = _verify_transfer_evidence_pairs(
+                pool_name, h_entry["objective"], h_entry["recipe"], h_entry["branch"],
+                row.get("transferCondition"),
+                eligible_cids=pool_unexposed_cids | set(fresh_verified),
+                admitted=admitted, components_map=components_map,
+                semantic_evidence=semantic_evidence, scope=scope,
+                verify_semantic_evidence=verify_semantic_evidence, now=now,
+            )
+            horizon_tr_pairs[h_idx] = tr_pairs
+            horizon_tr_diags[h_idx] = tr_diags
+        elig = sorted(fresh_verified)
         horizon_elig.append(elig)
         slot_name = f"horizon:{h_idx}"
         unified_requests.append({
@@ -3105,6 +3593,7 @@ def _reconcile_claims_and_horizon(attainment_claims, educational_horizon, expand
     claim_comp_exposure = {idx: {cr: set() for cr in info["comp_by_id"]} for idx, info in enumerate(prepared_claims)}
     claim_comp_candidates = {idx: {cr: set() for cr in info["comp_by_id"]} for idx, info in enumerate(prepared_claims)}
     claim_allocated_caps = {idx: set() for idx in range(len(prepared_claims))}
+    claim_allocated_cids = {idx: set() for idx in range(len(prepared_claims))}
     claims_consumed_caps = set()
     horizon_alloc_res = {}
 
@@ -3121,15 +3610,21 @@ def _reconcile_claims_and_horizon(attainment_claims, educational_horizon, expand
                     (cid for cid in elig if components_map[cid] == cap),
                     key=lambda cid: (-len(cov_by_cid[cid]), cid),
                 )
+                claim_allocated_cids[idx].add(chosen_cid)
                 for c_ref in cov_by_cid[chosen_cid]:
                     claim_comp_exposure[idx][c_ref].add(cap)
                     claim_comp_candidates[idx][c_ref].add(chosen_cid)
         elif slot_name.startswith("comp:"):
             idx, c_ref, elig = comp_slot_meta[slot_name]
+            tr_cids = {cid for pair in claim_transfer_verified_pairs[idx] for cid in pair[:2]}
             for cap in reused:
                 claims_consumed_caps.add(cap)
                 claim_allocated_caps[idx].add(cap)
-                chosen_cid = min(cid for cid in elig if components_map[cid] == cap)
+                chosen_cid = min(
+                    (cid for cid in elig if components_map[cid] == cap),
+                    key=lambda cid: (0 if cid in tr_cids else 1, cid),
+                )
+                claim_allocated_cids[idx].add(chosen_cid)
                 claim_comp_exposure[idx][c_ref].add(cap)
                 claim_comp_candidates[idx][c_ref].add(chosen_cid)
         elif slot_name.startswith("horizon:"):
@@ -3148,9 +3643,11 @@ def _reconcile_claims_and_horizon(attainment_claims, educational_horizon, expand
         pool_name = info["pool_name"]
         required_claim_families = info["required_claim_families"]
         comp_results = []
+        ev_by_cid = claim_comp_ev_ids[idx]
         for c in info["comps"]:
             cid_ref = c["componentId"]
             distinct = len(comp_exposure[cid_ref])
+            cands = sorted(comp_candidates[cid_ref])
             comp_results.append({
                 "componentId": cid_ref,
                 "groupRef": c["groupRef"],
@@ -3160,11 +3657,27 @@ def _reconcile_claims_and_horizon(attainment_claims, educational_horizon, expand
                 "distinctIndependentFamilies": distinct,
                 "missingIndependentFamilies": max(0, _A2F_MINIMUM_FAMILIES - distinct) if membership_resolved else None,
                 "a2fComponentMet": membership_resolved and distinct >= _A2F_MINIMUM_FAMILIES,
-                "admittedCandidateIds": sorted(comp_candidates[cid_ref]),
+                "admittedCandidateIds": cands,
                 "distinctCapacityComponentIds": sorted(comp_exposure[cid_ref]),
+                "verifiedEvidenceIds": sorted({ev_by_cid[cid][cid_ref] for cid in cands
+                                               if cid in ev_by_cid and cid_ref in ev_by_cid[cid]}),
             })
+
+        allocated_cids = claim_allocated_cids[idx]
+        tr_pairs = claim_transfer_verified_pairs[idx]
+        matched_tr_pairs = [
+            (b_cid, c_cid, ev_id) for b_cid, c_cid, ev_id in tr_pairs
+            if b_cid in allocated_cids and c_cid in allocated_cids
+            and components_map[b_cid] != components_map[c_cid]
+        ]
+        tr_ev_auth = bool(tr_pairs)
+        tr_cap_ver = bool(matched_tr_pairs)
+        tr_diags = list(claim_transfer_diags[idx])
+        if tr_pairs and not tr_cap_ver and "CURRICULUM_TRANSFER_CAPACITY_NOT_ALLOCATED" not in tr_diags:
+            tr_diags.append("CURRICULUM_TRANSFER_CAPACITY_NOT_ALLOCATED")
+        tr_verified_ids = sorted({ev_id for _, _, ev_id in matched_tr_pairs})
         a2f_met = (membership_resolved and all(r["a2fComponentMet"] for r in comp_results)
-                   and (not info["transfer_required"] or info["transfer_verified"] is True))
+                   and (not info["transfer_required"] or tr_cap_ver))
         if membership_resolved:
             existing_claim_slots = sum(
                 1 for s in pool_obj["baseSlots"]
@@ -3220,7 +3733,16 @@ def _reconcile_claims_and_horizon(attainment_claims, educational_horizon, expand
             "poolAllocation": alloc_res,
             "components": comp_results,
             "transferRequired": info["transfer_required"],
-            "transferConditionVerified": info["transfer_verified"],
+            "transferProposalStructurallyValid": info["transfer_proposal_valid"],
+            "transferEvidenceAuthenticated": tr_ev_auth if scope == "GENUINE" else False,
+            "simulatedTransferEvidenceAuthenticated": tr_ev_auth if scope == "TEST_ONLY" else False,
+            "transferCapacityVerified": tr_cap_ver if scope == "GENUINE" else False,
+            "simulatedTransferCapacityVerified": tr_cap_ver if scope == "TEST_ONLY" else False,
+            "transferConditionVerified": tr_cap_ver if scope == "GENUINE" else False,
+            "genuineTransferConditionVerified": tr_cap_ver if scope == "GENUINE" else False,
+            "simulatedTransferConditionVerified": tr_cap_ver if scope == "TEST_ONLY" else False,
+            "verifiedTransferEvidenceIds": tr_verified_ids,
+            "transferDiagnostics": sorted(set(tr_diags)),
             "stockDiagnostics": claim_diagnostics[idx],
             "inventoryScope": scope,
             "a2fMinimumSatisfied": a2f_met if scope == "GENUINE" else False,
@@ -3257,6 +3779,37 @@ def _reconcile_claims_and_horizon(attainment_claims, educational_horizon, expand
             fresh_opts = {components_map[cid] for cid in horizon_elig[h_idx]
                           if components_map[cid] not in claims_consumed_caps}
             reused = list(res["reusedFamilyIds"])
+            reused_set = set(reused)
+            allocated_cids_h = {
+                cid for cid in horizon_elig[h_idx]
+                if components_map[cid] in reused_set and components_map[cid] not in claims_consumed_caps
+            }
+            if row["purpose"] == "transfer":
+                tr_pairs_h = horizon_tr_pairs.get(h_idx, [])
+                matched_h = [
+                    (b_cid, c_cid, ev_id) for b_cid, c_cid, ev_id in tr_pairs_h
+                    if c_cid in allocated_cids_h and b_cid in admitted
+                    and components_map[b_cid] != components_map[c_cid]
+                ]
+                tr_ev_h = bool(tr_pairs_h)
+                tr_cap_h = bool(matched_h)
+                diags_h = list(horizon_tr_diags.get(h_idx, []))
+                if tr_pairs_h and not tr_cap_h and "CURRICULUM_TRANSFER_CAPACITY_NOT_ALLOCATED" not in diags_h:
+                    diags_h.append("CURRICULUM_TRANSFER_CAPACITY_NOT_ALLOCATED")
+                row["transferEvidenceAuthenticated"] = tr_ev_h if scope == "GENUINE" else False
+                row["simulatedTransferEvidenceAuthenticated"] = tr_ev_h if scope == "TEST_ONLY" else False
+                row["transferCapacityVerified"] = tr_cap_h if scope == "GENUINE" else False
+                row["simulatedTransferCapacityVerified"] = tr_cap_h if scope == "TEST_ONLY" else False
+                row["transferConditionVerified"] = tr_cap_h if scope == "GENUINE" else False
+                row["genuineTransferConditionVerified"] = tr_cap_h if scope == "GENUINE" else False
+                row["simulatedTransferConditionVerified"] = tr_cap_h if scope == "TEST_ONLY" else False
+                row["verifiedTransferEvidenceIds"] = sorted({ev_id for _, _, ev_id in matched_h})
+                row["transferDiagnostics"] = sorted(set(diags_h))
+                row["transferClassification"] = (
+                    "VERIFIED_CHANGED_COMMUNICATIVE_CONDITION" if tr_cap_h else
+                    "UNVERIFIED_TRANSFER_PROPOSAL" if row["transferProposalStructurallyValid"] else
+                    "UNSPECIFIED_CONDITION"
+                )
             row["freshCompatibleCapacity"] = len(fresh_opts)
             row["admittedFreshReuse"] = len(reused)
             row["admittedFreshFamilyIds"] = reused
@@ -3497,7 +4050,8 @@ def reconcile_curriculum_targets(targets, *, memberships=None, ledger=None,
                                  inventory=(), inventory_scope="GENUINE", verify_inventory=None,
                                  briefs=(), schemas=None, lexical_schemas=None, test_only=False,
                                  asset_admissions=(), verify_asset_use=None, educational_horizon=None,
-                                 attainment_claims=None):
+                                 attainment_claims=None, semantic_evidence=(),
+                                 verify_semantic_evidence=None):
     """Recompute the R02 recommended group floor through REQ-09.
 
     Alternatives are separately specified, never added to current demand.
@@ -3705,7 +4259,9 @@ def reconcile_curriculum_targets(targets, *, memberships=None, ledger=None,
         if educational_horizon is not None or attainment_claims is not None:
             claims_report, horizon_report = _reconcile_claims_and_horizon(
                 attainment_claims, educational_horizon, expanded, pool_context, groups,
-                memberships, frozen, expanded_counts["familySlots"], capacity_index)
+                memberships, frozen, expanded_counts["familySlots"], capacity_index,
+                semantic_evidence=semantic_evidence,
+                verify_semantic_evidence=verify_semantic_evidence)
             if horizon_report is not None:
                 report["educationalHorizon"] = horizon_report
         report["unresolvedMembershipGroupRefs"] = sorted(instruction - set(frozen))
