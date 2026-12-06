@@ -439,6 +439,242 @@ def check_core_structured(record, state) -> None:
         _structured_check(record, state, facts, path)
 
 
+# Product-bound gpt-image AGENTS.md, pre-render vocabulary illustration
+# contract. Keep the semantic mapping outside the frozen physical prompt.
+IMAGE_WORKFLOW_REVISION = "8cef0cc062989e6a2ec0b812d409a64bc77e3326"
+IMAGE_STYLE = (
+    "Single isolated soft 3D matte clay miniature vignette, centered in generous pure white space, "
+    "smooth rounded stylized forms, clean studio softbox lighting, soft subtle grounding shadow. "
+    "Use 2–3 colors from a warm terracotta, sage green, mustard yellow and deep navy palette, "
+    "plus natural or meaning-critical colors when needed. Flat pure white background, "
+    "clean blank margins, completely wordless."
+)
+IMAGE_OUTPUT = {"count": 1, "aspectRatio": "1:1", "wordless": True}
+
+
+def lexical_image_context(sense, inventory, *, contextual):
+    """Exact available lexical context; not a new sense or similarity index.
+
+    Include sibling senses, same-spelling homographs and existing direct
+    sense relations. The independent reviewer decides which are competing
+    interpretations. Missing inventory evidence never implies exhaustiveness.
+    """
+    from .spawn import _hash
+
+    def bound(record, *fields):
+        return {**{k: record[k] for k in ("_id", "revision", *fields) if k in record},
+                "recordDigest": _hash(record)}
+    active = sorted((r for r in inventory.values() if r.get("lifecycleStatus") == "active"),
+                    key=lambda r: r["_id"])
+    entry = inventory[sense["entryId"]]
+    siblings = [r for r in active if r["_id"].startswith("sns_")
+                and r["_id"] != sense["_id"] and r.get("entryId") == entry["_id"]]
+    homographs = {r["_id"]: r for r in active if r["_id"].startswith("lex_")
+                  and r["_id"] != entry["_id"] and r["language"] == entry["language"]
+                  and r["lemma"].casefold() == entry["lemma"].casefold()}
+    other_senses = [r for r in active if r["_id"].startswith("sns_")
+                    and r.get("entryId") in homographs]
+    relations = [r for r in active if r["_id"].startswith("rel_")
+                 and sense["_id"] in (r["sourceId"], r["targetId"])
+                 and r["sourceId"].startswith("sns_") and r["targetId"].startswith("sns_")]
+    linked_ids = {r[k] for r in relations for k in ("sourceId", "targetId")} - {sense["_id"]}
+    linked = [inventory[k] for k in sorted(linked_ids) if k in inventory
+              and inventory[k].get("lifecycleStatus") == "active"]
+    sense_fields = ("entryId", "definition", "register", "usageNote", "domain",
+                    "usageRestrictions", "contrastiveNotes", "examples")
+    result = {
+        "lexicalEntry": bound(entry, "lemma", "language", "pos", "entryKind", "homographNumber"),
+        "selectedSense": {**sense, "recordDigest": _hash(sense)},
+        "siblingSenses": [bound(r, *sense_fields) for r in siblings],
+        "homographEntries": [bound(r, "lemma", "language", "pos", "entryKind", "homographNumber")
+                             for r in homographs.values()],
+        "homographSenses": [bound(r, *sense_fields) for r in other_senses],
+        "relatedSenses": [bound(r, *sense_fields) for r in linked],
+        "senseRelations": [bound(r, "relationType", "sourceId", "targetId", "qualifiers") for r in relations],
+        "relatedEntries": [bound(inventory[k], "lemma", "language", "pos", "entryKind")
+                           for k in sorted({r["entryId"] for r in linked})],
+        "contrastiveNotes": sense.get("contrastiveNotes", []),
+        "inventoryCoverage": "AVAILABLE_CANONICAL_RECORDS_ONLY",
+    }
+    if contextual:
+        result["lexicalForms"] = [bound(r, "form", "locale") for r in active
+                                  if r["_id"].startswith("frm_") and r["entryId"] == entry["_id"]]
+    return result
+
+
+def _masked_lexical_occurrence(anchor, prefix, suffix, context):
+    """A single literal canonical occurrence must be wholly removed.
+
+    The canonical sense and anchor bind meaning; entry forms bind spelling.
+    No stemming, fuzzy matching, guessed inflection or repeated answer leak.
+    """
+    import re
+
+    start = len(prefix)
+    end = len(anchor) - len(suffix)
+    entry = context["lexicalEntry"]
+    surfaces = [(entry["lemma"], entry["_id"])]
+    surfaces.extend((form["form"], form["_id"]) for form in context["lexicalForms"])
+    exact, leaked = [], False
+    for surface, identifier in surfaces:
+        # Lookahead retains overlapping multiword occurrences as ambiguity.
+        pattern = r"(?=(?<!\w)(" + re.escape(surface) + r")(?!\w))"
+        for match in re.finditer(pattern, anchor, re.IGNORECASE):
+            if match.group(1).casefold() != surface.casefold():
+                continue
+            left, right = match.span(1)
+            if (left, right) == (start, end):
+                exact.append(identifier)
+            elif not (start <= left and right <= end):
+                leaked = True
+    if not exact or leaked:
+        return None
+    return {"span": [start, end], "text": anchor[start:end],
+            "canonicalSurfaceRefs": sorted(set(exact))}
+
+
+def image_semantic_claims(record, context):
+    """Validate the current pre-render mapping; never authenticate semantic judgment.
+
+    The caller derives context from exact admitted curriculum/source records.
+    Findings are subsequently reviewed using the existing independent QA and
+    claim-binding mechanism. Historical DATA-04 preparation is unchanged.
+    """
+    import re
+    from .spawn import _hash
+
+    production = record.get("production", {})
+    mapping = production.get("imageSemantic", {})
+    scene, prompt = record.get("sceneDescription", ""), record.get("prompt", "")
+    def text(value):
+        return isinstance(value, str) and bool(value.strip())
+    def fail(code):
+        return [code], None
+    banned = r"\b(?:vocabular(?:y|ies)|flashcards?|collections?|series|sets?|batches?|sheets?|grids?|collages?|panels?)\b"
+    leakage = (r"\b(?:the word|written text|printed text|printed letters?|large letters|"
+               r"lettering|typography|watermark|logo|caption|checkmarks?|thought bubbles?|"
+               r"motion lines|exclamation marks?)\b|(?:^|\s)\d+\.(?=\s)|\bcase\s+\d+\b|\b\d+\s*/\s*\d+\b")
+    if not text(prompt) or re.search(banned, prompt, re.I) or re.search(leakage, scene, re.I):
+        return fail("MEDIA_IMAGE_PROMPT_HYGIENE")
+    if (record.get("labels") or any(o.get("label") for o in record.get("requiredObjects", ()))
+            or record["sourceFacts"].get("kind") != "scene"):
+        return fail("MEDIA_IMAGE_PROMPT_HYGIENE")
+    if (not isinstance(mapping, dict) or mapping.get("workflowRevision") != IMAGE_WORKFLOW_REVISION
+            or mapping.get("targetRef") != context["targetRef"]
+            or mapping.get("sourceFactsDigest") != _hash(record["sourceFacts"])
+            or production.get("semanticTarget") != context["semanticTarget"]):
+        return fail("MEDIA_IMAGE_SEMANTIC_BINDING_UNVERIFIED")
+    fields = ("usageContext", "confusableWith", "decisiveVisualCues", "counterfactualContrast",
+              "semanticSalience", "visualFeasibility", "actorNecessity", "crossSenseConsistency")
+    if not all(text(mapping.get(k)) for k in fields):
+        return fail("MEDIA_IMAGE_SEMANTIC_BRIEF_INCOMPLETE")
+    if mapping["confusableWith"].strip() == production["semanticTarget"].strip():
+        return fail("MEDIA_IMAGE_CONTRAST_INVALID")
+    people = mapping.get("requiresPeople")
+    characters = mapping.get("characterAppearance")
+    if type(people) is not bool or not isinstance(characters, list):
+        return fail("MEDIA_IMAGE_ACTOR_GATE_INVALID")
+    if people:
+        if (not 1 <= len(characters) <= 3
+                or any(not isinstance(c, dict) or set(c) != {"age", "hair", "clothing"}
+                       or any(not text(v) or v.casefold() not in scene.casefold() for v in c.values())
+                       for c in characters)
+                or len({_hash(c) for c in characters}) != len(characters)
+                or (len(characters) == 3 and "tight medium shot" not in scene.casefold())):
+            return fail("MEDIA_IMAGE_ACTOR_GATE_INVALID")
+        actor = "expressive natural pose, distinct character appearance"
+    else:
+        if characters or re.search(r"\b(?:people|person|human|man|woman|boy|girl|child|children|adult|hands?|fingers?)\b",
+                                   scene, re.I):
+            return fail("MEDIA_IMAGE_ACTOR_GATE_INVALID")
+        actor = "object-only scene, no people, no hands"
+    if not text(scene):
+        return fail("MEDIA_IMAGE_SEMANTIC_BRIEF_INCOMPLETE")
+    expected = scene + (" " if scene.endswith((".", "!", "?")) else ". ") + IMAGE_STYLE + " " + actor
+    if prompt != expected:
+        return fail("MEDIA_IMAGE_CANONICAL_PROMPT_MISMATCH")
+    output = mapping.get("output")
+    if output != IMAGE_OUTPUT or type(output.get("count")) is not int or type(output.get("wordless")) is not bool:
+        return fail("MEDIA_IMAGE_OUTPUT_SPECIFICATION_INVALID")
+    classification = production.get("classification")
+    contextual = None
+    if classification == "CONTEXTUAL":
+        anchor, masked = production.get("semanticAnchor"), mapping.get("maskedAnchor")
+        if (not text(anchor) or "___" in anchor or not text(masked) or masked.count("___") != 1
+                or not all(text(mapping.get(k)) for k in
+                           ("maskedAnchorAlone", "maskedAnchorWithScene", "contextualAddedValue"))
+                or mapping["maskedAnchorAlone"].strip() == mapping["maskedAnchorWithScene"].strip()):
+            return fail("MEDIA_IMAGE_CONTEXTUAL_ANCHOR_INCOMPLETE")
+        prefix, suffix = masked.split("___")
+        if (not anchor.startswith(prefix) or not anchor.endswith(suffix)
+                or len(anchor) <= len(prefix) + len(suffix)):
+            return fail("MEDIA_IMAGE_MASKED_ANCHOR_MISMATCH")
+        occurrence = {"span": [len(prefix), len(anchor) - len(suffix)],
+                      "text": anchor[len(prefix):len(anchor) - len(suffix)]}
+        if "lexicalEntry" in context:
+            occurrence = _masked_lexical_occurrence(anchor, prefix, suffix, context)
+            if occurrence is None:
+                return fail("MEDIA_IMAGE_MASKED_TARGET_MISMATCH")
+        contextual = {"anchor": anchor, "maskedAnchor": masked, "maskedOccurrence": occurrence,
+                      "anchorAlone": mapping["maskedAnchorAlone"],
+                      "anchorWithScene": mapping["maskedAnchorWithScene"],
+                      "addedValue": mapping["contextualAddedValue"]}
+    elif classification != "DIRECT" or any(k in mapping for k in
+            ("maskedAnchor", "maskedAnchorAlone", "maskedAnchorWithScene", "contextualAddedValue")):
+        return fail("MEDIA_IMAGE_CLASSIFICATION_INVALID")
+    return [], {
+        "reviewBoundary": {
+            "workflowRevision": IMAGE_WORKFLOW_REVISION,
+            "scope": "PRE_RENDER_KEYED_SEMANTIC_REVIEW",
+            "renderedPixels": "NOT_VERIFIED",
+            "criteria": {
+                "identity": "Check the exact meaning, usage, target and source; no alternate sense substitution.",
+                "contrast": "Challenge the closest plausible interpretations, including available canonical competitors.",
+                "counterfactual": "Change only the decisive cues while retaining unrelated conditions; the reading must change or weaken.",
+                "salience": "Foreground the distinguishing attribute, interaction or result at thumbnail size; remove decorative or competing details.",
+                "feasibility": "All essential cues coexist in one coherent static moment, visibly and unobstructed; no invented history, temporal frequency ratios or unsupported causality.",
+                "actorGate": "Object-only unless indispensable human action, intention, emotion or interaction; prefer at most two people; justify three and tight framing; vary appearance across distinct available scenes.",
+                "crossSense": "Preserve relative distinctions and comparable conditions across available related senses and scenes; explicitly identify absent evidence.",
+                "imageability": "DIRECT must distinguish the intended meaning from the scene alone; CONTEXTUAL must add meaningful evidence to its exact anchor; classify NONE instead if misleading or decorative.",
+                "contextualAddedValue": "Compare what the exact masked anchor alone establishes against what the physical scene adds; reject no-added-value or literal idiom substitutions.",
+                "scene": "Smallest sufficient physical scene; preserve reviewed source facts, figurative meaning and only necessary objects.",
+                "prompt": "Visible physical content only, no abstract labels, definitions, POS, answer-bearing text, orchestration or forbidden prompt terms.",
+                "artDirection": "Canonical style, clean framing, natural skin, food and animal colors; no decorative effects, text, icons or logos.",
+                "output": "One independent wordless square image; no composite, unrelated reference or cropping workaround.",
+            },
+        },
+        "identity": {"context": context, "sourceBinding": record["sourceBinding"],
+                     "meaning": production["semanticTarget"], "usageContext": mapping["usageContext"]},
+        "contrast": {"confusableWith": mapping["confusableWith"], "decisiveVisualCues": mapping["decisiveVisualCues"]},
+        "counterfactual": mapping["counterfactualContrast"],
+        "salience": mapping["semanticSalience"],
+        "feasibility": mapping["visualFeasibility"],
+        "actorGate": {"requiresPeople": people, "necessity": mapping["actorNecessity"],
+                      "characterAppearance": characters, "modifier": actor},
+        "crossSense": mapping["crossSenseConsistency"],
+        "imageability": classification,
+        "contextualAddedValue": contextual,
+        "scene": {"description": scene, "visibleFacts": record["sourceFacts"],
+                  "objects": record["requiredObjects"], "relations": record.get("spatialRelations", [])},
+        "prompt": prompt, "artDirection": IMAGE_STYLE, "output": output,
+    }
+
+
+def none_image_claims(selection, context):
+    """NONE is a semantic disposition, not an image specification."""
+    if (not isinstance(selection, dict)
+            or set(selection) != {"classification", "semanticTarget", "targetRef", "workflowRevision", "reason"}
+            or selection["classification"] != "NONE"
+            or selection["semanticTarget"] != context["semanticTarget"]
+            or selection["targetRef"] != context["targetRef"]
+            or selection["workflowRevision"] != IMAGE_WORKFLOW_REVISION
+            or not isinstance(selection["reason"], str) or not selection["reason"].strip()):
+        return None
+    return {"identity": context,
+            "imageability": {"classification": "NONE", "reason": selection["reason"],
+                "reviewCriterion": "No defensible visual added value or nearest competing reading remains misleading; never classify NONE because of rendering failure."}}
+
+
 def _image_check(record, state) -> None:
     facts = record["sourceFacts"]
     # Free-text scene relations cannot establish the reviewed data-graphic

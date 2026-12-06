@@ -799,9 +799,10 @@ def _exercise_media_requirements(modes, requirements):
             yield -1, modality, ("OPTIONAL" if requirements[modality] == "OPTIONAL" else "NOT_APPLICABLE")
 
 
-def _curriculum_media(b, contract, item, answer, extras, canonical, schemas):
+def _curriculum_media(b, contract, item, answer, extras, canonical, schemas, *, inventory):
     """Resolve required/selected uses against exact DATA-04 inputs, not assets."""
     from .whole_app import _key
+    from .whole_app_semantics import IMAGE_WORKFLOW_REVISION, none_image_claims, lexical_image_context
 
     sources = [r for r in extras if r["kind"] == "stimulus"]
     instruction = contract["learningContent"]
@@ -814,7 +815,9 @@ def _curriculum_media(b, contract, item, answer, extras, canonical, schemas):
     current = tuple(canonical_by_key.values())
     consumer = b["candidateId"] + "@" + str(b["revision"])
     targets, preparations = [], []
+    image_claims = {}
     lexical = {r["_id"]: r for r in canonical if "_id" in r}
+    groups = {g["targetRef"]: g for g in [contract["semanticTarget"], *contract["supportTargets"]]}
     def add(slot, modality, requirement, selected, binding, record, selection=None,
             *, layer, group_ref, member_id, source_index=None):
         target = {"consumer": consumer, "slot": slot, "modality": modality,
@@ -837,6 +840,21 @@ def _curriculum_media(b, contract, item, answer, extras, canonical, schemas):
             _require(isinstance(selected_image, dict), "CURRICULUM_MEDIA_SELECTION_INVALID")
             target.update({k: selected_image[k] for k in ("classification", "semanticTarget", "semanticAnchor")
                            if k in selected_image})
+            if target.get("classification") == "NONE":
+                _require(record is None and not any(k in selected_image for k in
+                    ("prompt", "generationPrompt", "sceneDescription", "imageSemantic")),
+                    "CURRICULUM_MEDIA_NONE_HAS_GENERATION_INPUT")
+            if record is not None and record.get("renderingOrigin") == "ai_pre_generated":
+                production = record.get("production", {})
+                _require(selection is None or all(production.get(k) == selected_image.get(k)
+                    for k in ("classification", "semanticTarget", "semanticAnchor")),
+                    "CURRICULUM_MEDIA_SELECTION_MISMATCH")
+                mapping = production.get("imageSemantic", {})
+                if isinstance(mapping, dict):
+                    mapped_ref = mapping.get("targetRef")
+                    if isinstance(mapped_ref, dict) and member_id.startswith("sns_"):
+                        _require(mapped_ref.get("id") in (None, member_id),
+                                 "CURRICULUM_MEDIA_IMAGE_SENSE_MISMATCH")
             if (layer == "knowledge" and member_id.startswith("sns_") and record is None
                     and target.get("classification") in {"DIRECT", "CONTEXTUAL"}):
                 _require(target.get("semanticTarget") == lexical[member_id]["definition"],
@@ -852,10 +870,31 @@ def _curriculum_media(b, contract, item, answer, extras, canonical, schemas):
                 _require(target.get("semanticTarget") == lexical[member_id]["definition"],
                          "CURRICULUM_MEDIA_IMAGE_SENSE_MISMATCH")
                 target["compatibilityContext"] = {"sense": member}
+            if (record is None or record.get("renderingOrigin") == "ai_pre_generated"):
+                sense = lexical.get(member_id) if member_id.startswith("sns_") else None
+                semantic_context = {"workflowRevision": IMAGE_WORKFLOW_REVISION,
+                    "targetRef": {k: member[k] for k in ("id", "revision", "recordDigest")},
+                    "semanticTarget": (sense["definition"] if sense is not None else
+                        b["construct"] if layer == "exercise" else groups[group_ref]["focus"]),
+                    "groupRef": group_ref, "layer": layer}
+                if sense is not None:
+                    # Semantic context is derived from the authoritative inventory;
+                    # it does not add instructional knowledge dependencies.
+                    semantic_context.update(lexical_image_context(sense, inventory,
+                        contextual=target.get("classification") == "CONTEXTUAL"))
+                target["imageSemanticContext"] = semantic_context
+                if record is None and target.get("classification") == "NONE":
+                    target["imageSemanticSelection"] = deepcopy(selected_image)
+                    claims = none_image_claims(selected_image, semantic_context)
+                    if claims is not None:
+                        image_claims[slot] = claims
         targets.append((target, record))
         if record is not None:
-            preparations.append({"slot": slot, **prepare_media_specification(
-                record, schemas=schemas, canonical_records=current)})
+            prepared = prepare_media_specification(record, schemas=schemas, canonical_records=current,
+                image_context=target.get("imageSemanticContext"))
+            preparations.append({"slot": slot, **prepared})
+            if "semanticClaims" in prepared:
+                image_claims[slot] = prepared["semanticClaims"]
     # Existing producer has already materialized exact embedded/shared source
     # bindings and the not-generated media specifications for these slots.
     media = iter(r for r in extras if r["kind"] in {"audio_source", "image_source"})
@@ -876,7 +915,6 @@ def _curriculum_media(b, contract, item, answer, extras, canonical, schemas):
     # Knowledge references and instructional uses are separate consumer uses.
     # They may share a compatible DATA-04 specification, but never inflate the
     # exercise-source counts or imply a generated/verified asset.
-    groups = {g["targetRef"]: g for g in [contract["semanticTarget"], *contract["supportTargets"]]}
     selected_inputs = {}
     for row in b.get("mediaInputs", []):
         _require(isinstance(row, dict) and row.get("scope") in {"knowledge", "learningContent"}
@@ -958,8 +996,62 @@ def _curriculum_media(b, contract, item, answer, extras, canonical, schemas):
                     layer=scope, group_ref=ref, member_id=member)
     _require(not selected_inputs, "CURRICULUM_MEDIA_INPUT_UNATTRIBUTED")
     result = reconcile_media_targets(targets, schemas=schemas, canonical_records=current)
+    if image_claims:
+        contract["imageSemanticClaims"] = image_claims
     return preparations, {"inputs": deepcopy(b.get("mediaInputs", [])),
                           "targets": [t for t, _ in targets], **result}
+
+
+def _bind_image_cohort_context(drafts):
+    """Bind the available selected scenes across an immutable cohort.
+
+    Separate producer batches from this cohort see the same review context.
+    No fabricated prior images or unrelated inventory-wide comparisons.
+    """
+    scenes = []
+    for draft in drafts:
+        contract = draft["curriculumContract"]
+        for slot, claims in contract.get("imageSemanticClaims", {}).items():
+            if "scene" not in claims:
+                continue
+            context = claims["identity"]["context"]
+            scenes.append((draft, slot, claims, context))
+    for draft, slot, claims, context in scenes:
+        peers = {}
+        target = context["targetRef"]["id"]
+        related = {target, *(r["_id"] for key in ("siblingSenses", "homographSenses", "relatedSenses")
+                             for r in context.get(key, []))}
+        actor = claims["actorGate"]
+        for _, _, other, other_context in scenes:
+            other_target = other_context["targetRef"]["id"]
+            if (other_target == target and other["prompt"] == claims["prompt"]):
+                # Compatible reuse of the same scene is not a second mascot.
+                continue
+            if other_target not in related and not (actor["requiresPeople"] and other["actorGate"]["requiresPeople"]):
+                continue
+            appearance = other["actorGate"]["characterAppearance"]
+            if actor["requiresPeople"] and other["actorGate"]["requiresPeople"]:
+                own = {tuple(c[k].strip().casefold() for k in ("age", "hair", "clothing"))
+                       for c in actor["characterAppearance"]}
+                theirs = {tuple(c[k].strip().casefold() for k in ("age", "hair", "clothing"))
+                          for c in appearance}
+                _require(not own.intersection(theirs), "CURRICULUM_IMAGE_ACTOR_APPEARANCE_REUSED")
+            peer = {"targetRef": other_context["targetRef"], "scene": other["scene"],
+                    "promptDigest": _hash(other["prompt"]), "contrast": other["contrast"],
+                    "counterfactual": other["counterfactual"], "actorGate": other["actorGate"]}
+            peers[_hash(peer)] = peer
+        claims["peerScenes"] = {"coverage": "AVAILABLE_IMMUTABLE_COHORT_SCENES_ONLY",
+            "scenes": [peers[k] for k in sorted(peers)],
+            "reviewCriterion": "Preserve semantic distinctions and vary actor appearance across distinct scenes; do not claim comparison with unavailable earlier scenes."}
+        contract = draft["curriculumContract"]
+        preparation = next(p for p in contract["mediaPreparation"] if p["slot"] == slot)
+        preparation["semanticClaims"]["peerScenes"] = claims["peerScenes"]
+        reconciliation = contract["mediaReconciliation"]
+        row = next(r for t,r in zip(reconciliation["targets"], reconciliation["requirements"], strict=True)
+                   if t["slot"] == slot)
+        row["useBindingDigest"] = _hash({"use": row["useBindingDigest"], "peerScenes": claims["peerScenes"]})
+    for draft in drafts:
+        draft["snapshotDigest"] = _hash({k:v for k,v in draft.items() if k != "snapshotDigest"})
 
 
 def produce_text_cohort(briefs, *, ledger, lexical_schemas, schemas, authority, historical=False,
@@ -1141,7 +1233,7 @@ def produce_text_cohort(briefs, *, ledger, lexical_schemas, schemas, authority, 
             draft["sourceModalities"] = modes
         if curriculum is not None:
             prepared, reconciliation = _curriculum_media(b, curriculum, item, spec, extra,
-                tuple(index[k] for k in sorted(seen)), schemas)
+                tuple(index[k] for k in sorted(seen)), schemas, inventory=index)
             curriculum["mediaPreparation"] = prepared
             curriculum["mediaReconciliation"] = reconciliation
             draft["curriculumContract"] = curriculum
@@ -1150,6 +1242,7 @@ def produce_text_cohort(briefs, *, ledger, lexical_schemas, schemas, authority, 
         draft["snapshotDigest"] = _hash(draft)
         drafts.append(draft)
     if curriculum_targets is not None:
+        _bind_image_cohort_context(drafts)
         # Mechanical exact-content and reviewed-equivalence collision checks.
         # Different text/UUID alone does not establish unseen status; the
         # independent reviewer must additionally authenticate exposure history.
@@ -2168,7 +2261,7 @@ def _curriculum_media_counts(rows):
         "requiredAudioBindings", "requiredImageBindings", "selectedOptionalBindings",
         "unselectedOptionalBindings", "noneImageBindings", "unresolvedMembershipBindings",
         "unresolvedSelectionBindings", "demandBindings", "selectedGenerationBindings",
-        "missingSpecifications", "blockedSpecifications", "readyBindings",
+        "missingSpecifications", "blockedSpecifications", "readyBindings", "pendingSemanticReviewBindings",
         "selectedAudioBindings", "selectedImageBindings", "minimumAudioUtteranceBindings",
         "knownAudioUtteranceBindings", "unknownAudioUtteranceBindings", "knownAudioAssemblyBindings",
         "minimumAudioAssemblyBindings", "aiSceneRequirementBindings", "deterministicGraphicRequirementBindings",
@@ -2198,7 +2291,8 @@ def _curriculum_media_counts(rows):
         if row["generationDemand"]:
             counts["selected" + modality.title() + "Bindings"] += 1
         status = row["specificationReadiness"]
-        counts["missingSpecifications"] += demand and status != "READY"
+        counts["missingSpecifications"] += demand and status not in ("READY", "REVIEW_REQUIRED")
+        counts["pendingSemanticReviewBindings"] += status == "REVIEW_REQUIRED"
         counts["blockedSpecifications"] += demand and status == "BLOCKED"
         if modality == "audio" and demand:
             minimum = row.get("minimumTurns", 1)

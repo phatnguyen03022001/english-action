@@ -1039,7 +1039,8 @@ def validate_whole_app(records: list[dict], *, schemas: WholeAppSchemas,
 
 
 def prepare_media_specification(record: dict, *, schemas: WholeAppSchemas,
-                                canonical_records: tuple[dict, ...] = ()) -> dict:
+                                canonical_records: tuple[dict, ...] = (),
+                                image_context: dict | None = None) -> dict:
     """Validate preparation inputs, not generated assets or genuine content quality.
 
     Canonical inputs have the same independently verified exact-revision trust
@@ -1048,7 +1049,7 @@ def prepare_media_specification(record: dict, *, schemas: WholeAppSchemas,
     """
     from copy import deepcopy
     from .spawn import _hash
-    from .whole_app_semantics import audio_producer_inputs
+    from .whole_app_semantics import audio_producer_inputs, image_semantic_claims
 
     result = {"schemaValidity": "FAIL", "sourceAndSemanticValidity": "NOT_VERIFIED",
               "specificationReadiness": "BLOCKED", "compatibilityKey": None,
@@ -1129,6 +1130,21 @@ def prepare_media_specification(record: dict, *, schemas: WholeAppSchemas,
                   compatibilityKey=_hash({"kind": record["kind"], "semanticIdentity": semantic_identity,
                                           "material": material}),
                   useBindingDigest=_hash(record), producerInputs=deepcopy(inputs))
+    if (image_context is not None and record["kind"] == "image_source"
+            and record["renderingOrigin"] == "ai_pre_generated"):
+        issues, claims = image_semantic_claims(record, image_context)
+        if issues:
+            result.update(specificationReadiness="BLOCKED", sourceAndSemanticValidity="BLOCKED",
+                          compatibilityKey=None, useBindingDigest=None, producerInputs=None,
+                          diagnostics=issues)
+        else:
+            # This is the keyed review input, not a generation handoff. A
+            # separately authenticated exact review must unlock the frozen input.
+            result.update(specificationReadiness="REVIEW_REQUIRED", producerInputs=None,
+                          reviewInputs=deepcopy(inputs), semanticClaims=deepcopy(claims))
+            # Exact semantic context changes invalidate current-use binding,
+            # even when frozen physical input and instructional IDs are unchanged.
+            result["useBindingDigest"] = _hash({"specification": record, "imageContext": image_context})
     return result
 
 
@@ -1165,6 +1181,10 @@ def select_media_target(target: dict) -> dict:
     if modality == "image":
         classification = target.get("classification")
         if classification == "NONE":
+            if "imageSemanticContext" in target:
+                from .whole_app_semantics import none_image_claims
+                if none_image_claims(target.get("imageSemanticSelection"), target["imageSemanticContext"]) is None:
+                    return result
             if not required:
                 result.update(targetValidity="PASS", specificationReadiness="NOT_APPLICABLE")
             return result
@@ -1232,9 +1252,14 @@ def reconcile_media_targets(target_specs, *, schemas: WholeAppSchemas,
                                  for k in ("classification", "semanticTarget", "semanticAnchor")))
             if bound:
                 prepared = prepare_media_specification(specification, schemas=schemas,
-                                                       canonical_records=canonical_records)
+                                                       canonical_records=canonical_records,
+                                                       image_context=target.get("imageSemanticContext"))
                 row["specificationReadiness"] = prepared["specificationReadiness"]
-                if prepared["specificationReadiness"] == "READY":
+                if ("imageSemanticContext" in target and prepared["specificationReadiness"] == "BLOCKED"
+                        and row["targetValidity"] != "BLOCKED"):
+                    row["targetValidity"] = "BLOCKED"
+                    counts["blockedTargets"] += 1
+                if prepared["specificationReadiness"] in ("READY", "REVIEW_REQUIRED"):
                     spec_key = prepared["compatibilityKey"]
                     if "compatibilityContext" in target:
                         spec_key = _hash({"material": spec_key, "context": target["compatibilityContext"]})
@@ -1246,10 +1271,13 @@ def reconcile_media_targets(target_specs, *, schemas: WholeAppSchemas,
                     row["useBindingDigest"] = _hash({"requirement": key,
                         "binding": prepared["useBindingDigest"],
                         **({"context": target["useContext"]} if "useContext" in target else {})})
-                    unique.setdefault(spec_key, specification)
+                    if prepared["specificationReadiness"] == "READY":
+                        unique.setdefault(spec_key, specification)
+                    else:
+                        counts["pendingSemanticReviewBindings"] += 1
             elif specification is not None:
                 row["specificationReadiness"] = "BLOCKED"
-            if row["specificationReadiness"] != "READY":
+            if row["specificationReadiness"] not in ("READY", "REVIEW_REQUIRED"):
                 counts["missingSpecifications"] += 1
         if row["requiredUseBlocked"]:
             counts["requiredUseBlocked"] += 1

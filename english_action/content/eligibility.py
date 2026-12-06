@@ -5,7 +5,7 @@ snapshot, and independent QA, source, rights, policy and dependency verifiers.
 JSON labels and mechanical projection are not authority.
 """
 from copy import deepcopy
-from .whole_app_semantics import reviewed_blank_sets
+from .whole_app_semantics import IMAGE_WORKFLOW_REVISION, reviewed_blank_sets
 from datetime import datetime, timezone
 import re
 from typing import Callable
@@ -283,7 +283,12 @@ def _assess_bound(item, packet, binding, corrections, *, n2,
             solutions_valid = (isinstance(solutions, list) and bool(solutions)
                                and all(isinstance(v, str) and v.strip() for v in solutions)
                                and {v.strip() for v in solutions} == {v.strip() for v in proposed})
-        valid = (exact_factory_evidence(qa_run)
+        image_review_current = (n2 or not item["content"].get("curriculumContract", {}).get("imageSemanticClaims")
+                                or (not qa_run.get("revokedAt") and not qa_run.get("disputed")
+                                    and qa_run.get("status") not in ("revoked", "disputed", "expired")
+                                    and (not any(k in qa_run for k in ("verifiedAt", "expiresAt"))
+                                         or _fresh(qa_run, datetime.now(timezone.utc)))))
+        valid = (image_review_current and exact_factory_evidence(qa_run)
                  and qa_run.get("candidateId") == candidate_id
                  and qa_run.get("candidateRevision") == item["revision"]
                  and qa_run.get("contentHash") == item["contentHash"]
@@ -420,6 +425,13 @@ def _foundation_qa_findings(item, packet, evaluation, blind):
                     "mediaReconciliation", "exposureHistory"):
             if not finding(checks.get("curriculum:" + key), curriculum[key]):
                 return False
+        for slot, claims in curriculum.get("imageSemanticClaims", {}).items():
+            for rule, value in claims.items():
+                if not finding(checks.get("imageSemantic:" + slot + ":" + rule), value):
+                    return False
+        if curriculum.get("imageSemanticClaims") and not finding(
+                checks.get("curriculum:mediaPreparation"), curriculum["mediaPreparation"]):
+            return False
         metadata = curriculum.get("consumerMetadata")
         if metadata is None:
             return False
@@ -539,7 +551,12 @@ def _foundation_claim_digests(item, packet):
     core, answer = item["content"]["item"], item["content"]["answerSpec"]
     # Bind material assertions and reviewed response alternatives separately.
     metadata = item["content"].get("curriculumContract", {}).get("consumerMetadata", {})
-    return {**{"/content/curriculumContract/consumerMetadata/" + k: _hash(v)
+    def pointer(key):
+        return key.replace("~", "~0").replace("/", "~1")
+    image_claims = item["content"].get("curriculumContract", {}).get("imageSemanticClaims", {})
+    return {**{"/content/curriculumContract/imageSemanticClaims/" + pointer(slot) + "/" + pointer(rule): _hash(value)
+                for slot, claims in image_claims.items() for rule, value in claims.items()},
+            **{"/content/curriculumContract/consumerMetadata/" + k: _hash(v)
                 for k, v in metadata.items() if k != "version"},
             **{"/content/curriculumContract/" + k: _hash(v)
                 for k, v in item["content"].get("curriculumContract", {}).items()
@@ -774,6 +791,34 @@ def assess_foundation_text(snapshot, *, verify_snapshot=None, **evidence):
             result["reasons"] = sorted(set(result["reasons"] +
                 [d["code"] for d in snapshot["draft"]["validation"]["diagnostics"]]))
         technical = result["outcome"]
+        image_claims = curriculum.get("imageSemanticClaims", {})
+        if image_claims or any(t.get("imageSemanticContext") for t in curriculum["mediaReconciliation"]["targets"]):
+            rows = dict(zip((t["slot"] for t in curriculum["mediaReconciliation"]["targets"]),
+                            curriculum["mediaReconciliation"]["requirements"], strict=True))
+            ready = []
+            if technical == "ELIGIBLE":
+                for preparation in curriculum["mediaPreparation"]:
+                    slot = preparation["slot"]
+                    if preparation["specificationReadiness"] == "REVIEW_REQUIRED":
+                        row = rows[slot]
+                        ready.append({"slot": slot, "specificationReadiness": "READY",
+                                      "compatibilityKey": row["compatibilityKey"],
+                                      "specificationDigest": row["specificationDigest"],
+                                      "useBindingDigest": row["useBindingDigest"],
+                                      "producerInputs": deepcopy(preparation["reviewInputs"]),
+                                      "sourceBinding": deepcopy(image_claims[slot]["identity"]["sourceBinding"]),
+                                      "semanticClaims": deepcopy(image_claims[slot])})
+            result["imageSemanticPreparation"] = {
+                "status": "READY" if technical == "ELIGIBLE" else "HOLD",
+                "workflowRevision": IMAGE_WORKFLOW_REVISION,
+                "specifications": ready,
+                "uniqueReadyImageSpecifications": len({r["compatibilityKey"] for r in ready}),
+                "reviewedNoneSlots": sorted(slot for slot, claims in image_claims.items()
+                    if isinstance(claims["imageability"], dict)) if technical == "ELIGIBLE" else [],
+                "binding": deepcopy(result["binding"]), "qaRunId": result.get("qaRunId"),
+                "evidenceIds": deepcopy(result.get("evidenceIds", [])),
+                "evidenceScope": snapshot["draft"].get("evidenceScope", curriculum.get("evidenceScope")),
+                "generationAuthorized": False, "publicationEligible": False}
         result["curriculumReview"] = {"status": "SUPPORTED" if technical == "ELIGIBLE" else technical,
                                       "reasons": list(result["reasons"]),
                                       "contractDigest": _hash(curriculum),

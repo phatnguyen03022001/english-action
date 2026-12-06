@@ -804,6 +804,31 @@ class RecoveryTests(unittest.TestCase):
         with self.assertRaises(ci.Blocked):
             ci.revision_targets(invalid, history)
 
+        image_revision = "0123456789"*4
+        history.append(image_revision)
+        self.target.update(curriculum_image_semantic_from=image_revision,
+                           curriculum_image_semantic_pin="a"*40)
+        image = ci.revision_targets(self.target, history)
+        self.assertEqual([image[k]["pin"] for k in history[:-1]],
+                         [final[k]["pin"] for k in history[:-1]])
+        self.assertTrue(all(not image[k].get("curriculum_image_semantic_active", False)
+                            for k in history[:-1]))
+        self.assertEqual(image[image_revision]["pin"], "a"*40)
+        self.assertTrue(image[image_revision]["curriculum_image_semantic_active"])
+        self.assertFalse(image[successor].get("curriculum_image_semantic_active", False))
+        declared = ci.historical_declared_pins(
+            {**self.target, "historical_pins": [[history[0], self.target["pin"]]]},
+            history, {v["pin"] for v in image.values()})
+        self.assertEqual(declared, {k:v["pin"] for k,v in image.items()})
+        for change in ({"curriculum_image_semantic_from": successor},
+                       {"curriculum_image_semantic_pin": "9"*40}):
+            with self.assertRaises(ci.Blocked):
+                ci.revision_targets({**self.target, **change}, history)
+        invalid = dict(self.target)
+        invalid.pop("curriculum_image_semantic_pin")
+        with self.assertRaises(ci.Blocked):
+            ci.revision_targets(invalid, history)
+
     def test_contract_gap_unverified_new_product_revision_blocks_execution(self):
         self.contract_gap_target()
         for product_history, expected in ((["b" * 40], "BLOCKED"),
