@@ -905,6 +905,32 @@ class RecoveryTests(unittest.TestCase):
         with self.assertRaises(ci.Blocked):
             ci.revision_targets(invalid, history)
 
+        horizon_revision = "fedcba1234" * 4
+        history.append(horizon_revision)
+        self.target.update(curriculum_transfer_horizon_fix_from=horizon_revision,
+                           curriculum_transfer_horizon_fix_pin="f" * 40)
+        horizon_fixed = ci.revision_targets(self.target, history)
+        self.assertEqual([horizon_fixed[k]["pin"] for k in history[:-1]],
+                         [sem_fixed[k]["pin"] for k in history[:-1]])
+        self.assertTrue(all(not horizon_fixed[k].get("curriculum_transfer_horizon_fix_active", False)
+                            for k in history[:-1]))
+        self.assertEqual(horizon_fixed[horizon_revision]["pin"], "f" * 40)
+        self.assertTrue(horizon_fixed[horizon_revision]["curriculum_transfer_horizon_fix_active"])
+        self.assertEqual(horizon_fixed[horizon_revision]["e02_product_revisions"],
+                         sem_fixed[sem_fix_revision]["e02_product_revisions"])
+        declared = ci.historical_declared_pins(
+            {**self.target, "historical_pins": [[history[0], self.target["pin"]]]},
+            history, {v["pin"] for v in horizon_fixed.values()})
+        self.assertEqual(declared, {k: v["pin"] for k, v in horizon_fixed.items()})
+        for change in ({"curriculum_transfer_horizon_fix_from": sem_fix_revision},
+                       {"curriculum_transfer_horizon_fix_pin": "d" * 40}):
+            with self.assertRaises(ci.Blocked):
+                ci.revision_targets({**self.target, **change}, history)
+        invalid = dict(self.target)
+        invalid.pop("curriculum_transfer_horizon_fix_pin")
+        with self.assertRaises(ci.Blocked):
+            ci.revision_targets(invalid, history)
+
     def test_contract_gap_unverified_new_product_revision_blocks_execution(self):
         self.contract_gap_target()
         for product_history, expected in ((["b" * 40], "BLOCKED"),
@@ -1623,6 +1649,45 @@ class IsolationTests(unittest.TestCase):
             regression.touch()
         else:
             raise AssertionError("Unexpected synthetic repository")
+
+    def test_transfer_horizon_adoption_requires_exact_curriculum_regression_count(self):
+        for active, count in ((False, 84), (True, 86)):
+            with self.subTest(active=active), tempfile.TemporaryDirectory() as tmp, \
+                    patch.dict(os.environ, {"RUNNER_TEMP": tmp, "GITHUB_SHA": "c" * 40,
+                                            "CENTRAL_CI_TOKEN": "never-pass"}):
+                target = {"pin": "b" * 40, "f01_active": False, "e02_active": True,
+                          "e02_product_revisions": ["d" * 40],
+                          "curriculum_enforcement_active": True,
+                          "curriculum_semantic_evidence_fix_active": True,
+                          "curriculum_transfer_horizon_fix_active": active}
+
+                def checkout(repo, sha, path, token=None):
+                    if repo == "english":
+                        path.mkdir()
+                        return
+                    self.synthetic_content_checkout(repo, sha, path, token)
+                    if repo == "english-content":
+                        integration = path / "tests/integration"
+                        integration.mkdir(parents=True)
+                        for name in ("foundation_authority.py", "test_foundation_recipe_authority.py",
+                                     "test_curriculum_contract.py"):
+                            (integration / name).touch()
+                        (path / "tools").mkdir()
+                        (path / "tools/foundation_authority.py").touch()
+                    else:
+                        (path / "english_action/content").mkdir(parents=True)
+                        (path / "english_action/content/foundation_authority.py").touch()
+
+                with patch.object(ci, "checkout", side_effect=checkout), \
+                        patch.object(ci, "command", return_value=True) as command, \
+                        contextlib.redirect_stdout(io.StringIO()):
+                    self.assertEqual(ci.verify("english-content", "a" * 40, target,
+                                               "content-quality", "secret"), "PASS")
+                calls = [call for call in command.call_args_list
+                         if "test_curriculum_contract.py" in call.args[0]]
+                self.assertEqual(len(calls), 1)
+                self.assertEqual(calls[0].kwargs["expected_tests"], count)
+                self.assertNotIn("CENTRAL_CI_TOKEN", calls[0].kwargs["env"])
 
     def test_child_commands_have_no_credentials_or_public_workflow_output_files(self):
         with patch.dict(os.environ, {"CENTRAL_CI_TOKEN": "do-not-pass", "GITHUB_TOKEN": "hidden",

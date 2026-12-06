@@ -70,6 +70,8 @@
       "curriculum_demand_accounting_fix_pin": "b1835c0164ff4855cf32f9291d029d7694677090",
       "curriculum_semantic_evidence_fix_from": "68ac8fa79e205fcec393b984fb59215310310963",
       "curriculum_semantic_evidence_fix_pin": "41b18e71defc82c10bfdff642cb4fc9b7949c304",
+      "curriculum_transfer_horizon_fix_from": "c2e1c7669f9afaa7b2f752d69da6af6ee467eead",
+      "curriculum_transfer_horizon_fix_pin": "d091ac361faa1e65b082d98d0de8b7619b17137f",
       "historical_pins": [
         ["4e72321f5ab6b96f621925a8195ac69a550cfe6b", "c36ba2180346bdb7475154820332c5d04b941456"],
         ["830beabc80e7c5c7fda05c6b3ec673cf89ad0e76", "dbc99e56ec3e415629313c0d151db88bb58f9a20"],
