@@ -168,6 +168,9 @@ class CurriculumTargets:
     plan_sha256: str
     authority: FoundationAuthority
     _plan_bytes: bytes
+    adopted_product_revision: str | None = None
+    adoption_factory_revision: str | None = None
+    adoption_sha256: str | None = None
 
     @property
     def closure(self) -> dict:
@@ -179,6 +182,14 @@ _CURRICULUM_DOCUMENTS = frozenset({
     "knowledge/product/content-bank-coverage.md",
     "knowledge/product/target-language-policy.md",
 })
+_ADOPTED_CURRICULUM_DOCUMENTS = frozenset({
+    "knowledge/product/decisions.md",
+    "knowledge/product/content-bank-coverage.md",
+    "knowledge/product/target-language-policy.md",
+    "knowledge/features/learning/practice-methods/spec.md",
+    "knowledge/features/learning/practice-methods/feedback-and-progression/spec.md",
+})
+_REQUIRED_TRANSFER_OBJECTIVES = frozenset({"B2/N1", "C1/N1", "C2/K3", "C2/T2"})
 _FOCUS_SCOPES = {"PRIMARY": "", "SUPPORT": " [support]", "OPTIONAL_VISUAL": " [visual]",
                  "SPOKEN_ONLY": " [speech]", "EXTENDED_ONLY": " [extended]"}
 
@@ -194,9 +205,100 @@ def _unique_json_object(pairs):
     return value
 
 
+def _extract_2g1_rows(product_text: str) -> dict[tuple[str, str], str]:
+    table = product_text.split("### 2G.1 Coverage focuses and applicable branches", 1)[1].split("### 2G.2", 1)[0]
+    rows = {}
+    for line in table.splitlines():
+        if not re.match(r"^\| [ABC][12]/", line):
+            continue
+        cells = [x.strip() for x in line.strip("|").split("|")]
+        _curriculum_require(len(cells) == 4 and tuple(cells[:2]) not in rows,
+                            "CURRICULUM_PRODUCT_ROW_MISMATCH")
+        rows[tuple(cells[:2])] = line
+    return rows
+
+
+def _verify_adopted_curriculum(
+    adoption_bytes: bytes, *, adopted_product_revision: str | None,
+    adoption_factory_revision: str | None, expected_adoption_sha256: str | None,
+    adopted_product_documents: Mapping[str, bytes] | None,
+    product_revision: str, factory_revision: str, expected_plan_sha256: str,
+    authority: FoundationAuthority, canonical_rows: dict[tuple[str, str], str],
+) -> None:
+    require = _curriculum_require
+    require(isinstance(adoption_bytes, bytes)
+            and isinstance(expected_adoption_sha256, str)
+            and sha256(adoption_bytes).hexdigest() == expected_adoption_sha256,
+            "CURRICULUM_ADOPTION_DIGEST_MISMATCH")
+    require(all(isinstance(v, str) and re.fullmatch(r"[0-9a-f]{40}", v)
+                for v in (adopted_product_revision, adoption_factory_revision)),
+            "CURRICULUM_ADOPTION_REVISION_INVALID")
+    try:
+        adoption = json.loads(adoption_bytes, object_pairs_hook=_unique_json_object)
+        require(adoption.get("task") == "FOUNDATION-44-PRODUCTION-DEMAND-RECONCILIATION"
+                and adoption.get("decision") == "FOUNDATION_44_R02_ADOPTED_SR_MC_RECONCILED"
+                and adoption.get("ownerDisposition") == "OWNER_ADOPTED",
+                "CURRICULUM_ADOPTION_UNSUPPORTED")
+        hist = adoption["historicalBaseline"]
+        require(hist["productCommit"] == product_revision
+                and hist["objectiveAuthorityCommit"] == authority.source_commit
+                and hist["factoryCommit"] == factory_revision
+                and hist["planSHA256"] == expected_plan_sha256,
+                "CURRICULUM_ADOPTION_BASELINE_MISMATCH")
+        adopted = adoption["adoptedAuthority"]
+        require(adopted["productCommit"] == adopted_product_revision
+                and adopted["objectiveAuthorityCommit"] == authority.source_commit,
+                "CURRICULUM_ADOPTED_PRODUCT_MISMATCH")
+        require(isinstance(adopted_product_documents, Mapping)
+                and set(adopted_product_documents) == _ADOPTED_CURRICULUM_DOCUMENTS
+                and set(adopted["documentBindings"]) == _ADOPTED_CURRICULUM_DOCUMENTS,
+                "CURRICULUM_ADOPTED_DOCUMENT_MISMATCH")
+        for path in sorted(_ADOPTED_CURRICULUM_DOCUMENTS):
+            raw = adopted_product_documents[path]
+            require(isinstance(raw, bytes), "CURRICULUM_ADOPTED_DOCUMENT_MISMATCH")
+            blob = sha1(b"blob " + str(len(raw)).encode("ascii") + b"\0" + raw).hexdigest()
+            require(adopted["documentBindings"][path] == {
+                "blob": blob, "sha256": sha256(raw).hexdigest()},
+                "CURRICULUM_ADOPTED_DOCUMENT_MISMATCH")
+        adopted_coverage = adopted_product_documents["knowledge/product/content-bank-coverage.md"].decode("utf-8")
+        require(_extract_2g1_rows(adopted_coverage) == canonical_rows,
+                "CURRICULUM_ADOPTED_ROW_MISMATCH")
+        decisions_text = adopted_product_documents["knowledge/product/decisions.md"].decode("utf-8")
+        target_lang_text = adopted_product_documents["knowledge/product/target-language-policy.md"].decode("utf-8")
+        require("### FOUNDATION-44 R02 adoption and production demand reconciliation" in decisions_text
+                and "**OWNER_ADOPTED" in decisions_text
+                and "**OWNER_ADOPTED (2026-12-06)" in adopted_coverage
+                and "**Status: OWNER_ADOPTED (2026-12-06)" in target_lang_text,
+                "CURRICULUM_ADOPTION_STATUS_UNVERIFIED")
+        policy = adoption["policyReconciliation"]
+        require(set(policy["approvedPolicies"]) == {"SR-01", "SR-02", "MC-01", "MC-02", "MC-03", "MC-04"}
+                and policy["a2fMinimumFamiliesPerRequiredComponent"] == 2
+                and set(policy["requiredTransferObjectives"]) == _REQUIRED_TRANSFER_OBJECTIVES
+                and policy["separatelyReportedTransferObjectiveCount"] == 53
+                and policy["delayedRetentionPolicy"] == "SEPARATELY_REPORTED_ALL_57"
+                and policy["exploratoryRetentionWindowDays"] == [7, 14]
+                and policy["exploratoryWindowIsProductionRequirement"] is False
+                and policy["srAdmissibleRecipeBranch"] == "N1-01:short_text:full_recall"
+                and policy["srInitialNewUnitsPerDay"] == 5
+                and policy["srMultipliesInventoryDemand"] is False,
+                "CURRICULUM_POLICY_RECONCILIATION_MISMATCH")
+        require(adoption["locks"] == {
+                "attainmentActivated": False, "productionAuthorized": False,
+                "publicationEligible": False, "gate3Authorized": False,
+                "runtimeAiAssessment": "OFF"},
+                "CURRICULUM_LOCKS_INVALID")
+    except (KeyError, TypeError, AttributeError, IndexError, UnicodeDecodeError) as exc:
+        raise ValueError("CURRICULUM_ADOPTION_INVALID") from exc
+
+
 def bind_curriculum_targets(plan_bytes: bytes, *, authority: FoundationAuthority,
                             product_revision: str, factory_revision: str,
-                            expected_plan_sha256: str, product_documents: Mapping[str, bytes]) -> CurriculumTargets:
+                            expected_plan_sha256: str, product_documents: Mapping[str, bytes],
+                            adoption_bytes: bytes | None = None,
+                            adopted_product_revision: str | None = None,
+                            adoption_factory_revision: str | None = None,
+                            expected_adoption_sha256: str | None = None,
+                            adopted_product_documents: Mapping[str, bytes] | None = None) -> CurriculumTargets:
     """Bind an R02 projection to independently authenticated source bytes.
 
     The caller must independently authenticate both repositories, commits and
@@ -249,15 +351,7 @@ def bind_curriculum_targets(plan_bytes: bytes, *, authority: FoundationAuthority
 
         path = "knowledge/product/content-bank-coverage.md"
         product = product_documents[path].decode("utf-8")
-        table = product.split("### 2G.1 Coverage focuses and applicable branches", 1)[1].split("### 2G.2", 1)[0]
-        canonical_rows = {}
-        for line in table.splitlines():
-            if not re.match(r"^\| [ABC][12]/", line):
-                continue
-            cells = [x.strip() for x in line.strip("|").split("|")]
-            require(len(cells) == 4 and tuple(cells[:2]) not in canonical_rows,
-                    "CURRICULUM_PRODUCT_ROW_MISMATCH")
-            canonical_rows[tuple(cells[:2])] = line
+        canonical_rows = _extract_2g1_rows(product)
         require(set(canonical_rows) == pairs, "CURRICULUM_PRODUCT_ROW_MISMATCH")
         seen_groups = set()
         for (objective, recipe), row in pair_rows.items():
@@ -330,5 +424,27 @@ def bind_curriculum_targets(plan_bytes: bytes, *, authority: FoundationAuthority
                         "CURRICULUM_SOURCE_MODE_MISMATCH")
     except (KeyError, TypeError, AttributeError, IndexError) as exc:
         raise ValueError("CURRICULUM_PROJECTION_INVALID") from exc
-    return CurriculumTargets(product_revision, factory_revision, expected_plan_sha256,
-                             authority, plan_bytes)
+    if adoption_bytes is None:
+        require(all(v is None for v in (adopted_product_revision, adoption_factory_revision,
+                                        expected_adoption_sha256, adopted_product_documents)),
+                "CURRICULUM_ADOPTION_INPUT_INVALID")
+        return CurriculumTargets(product_revision, factory_revision, expected_plan_sha256,
+                                 authority, plan_bytes)
+    _verify_adopted_curriculum(
+        adoption_bytes,
+        adopted_product_revision=adopted_product_revision,
+        adoption_factory_revision=adoption_factory_revision,
+        expected_adoption_sha256=expected_adoption_sha256,
+        adopted_product_documents=adopted_product_documents,
+        product_revision=product_revision,
+        factory_revision=factory_revision,
+        expected_plan_sha256=expected_plan_sha256,
+        authority=authority,
+        canonical_rows=canonical_rows,
+    )
+    return CurriculumTargets(
+        product_revision, factory_revision, expected_plan_sha256, authority, plan_bytes,
+        adopted_product_revision=adopted_product_revision,
+        adoption_factory_revision=adoption_factory_revision,
+        adoption_sha256=expected_adoption_sha256,
+    )

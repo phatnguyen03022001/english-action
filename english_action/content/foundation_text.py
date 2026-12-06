@@ -1939,8 +1939,8 @@ def _apply_production_target_selections(plan, result, operations, knowledge_grou
 
 
 
-def _reconcile_curriculum_capacity(targets, pools, contexts, groups, memberships, frozen,
-                                   index, inventory, scope, verify_inventory):
+def _reconcile_curriculum_capacity_detailed(targets, pools, contexts, groups, memberships, frozen,
+                                            index, inventory, scope, verify_inventory):
     """Match independently authenticated, current eligible families to exact slots.
 
     Use the existing maximum-compatible-capacity allocator, including its
@@ -2239,15 +2239,28 @@ def _reconcile_curriculum_capacity(targets, pools, contexts, groups, memberships
                           "byGroup": instruction_by_group,
                           **{dim: {k: instruction_counts(refs) for k,refs in rows.items()}
                              for dim,rows in instruction_dims.items()}}
-    return {"scope": scope, "all": dict(total), "instructionalCoverage": instruction_report,
-            "qualifiedFamilyCount": len(admitted),
-            "qualifiedCapacityComponents": len({components[cid] for cid in admitted}),
-            "unresolvedInventoryEvidence": len(diagnostics),
-            **{dim: {key: {**dict(v["counts"]), "availableCompatibleCapacity": len(v["available"]),
-                           "excessCapacity": len(v["available"] - consumed)} for key, v in rows.items()}
-               for dim, rows in dimensions.items()},
-            "slots": slot_list, "diagnostics": {k: sorted(set(v)) for k,v in diagnostics.items()},
-            "productionAuthorized": False, "publicationEligible": False}
+    base_consumed = {c for slot in slot_list if slot["phase"] == "base" for c in slot["admittedFamilyIds"]}
+    report = {"scope": scope, "all": dict(total), "instructionalCoverage": instruction_report,
+              "qualifiedFamilyCount": len(admitted),
+              "qualifiedCapacityComponents": len({components[cid] for cid in admitted}),
+              "unresolvedInventoryEvidence": len(diagnostics),
+              **{dim: {key: {**dict(v["counts"]), "availableCompatibleCapacity": len(v["available"]),
+                             "excessCapacity": len(v["available"] - consumed)} for key, v in rows.items()}
+                 for dim, rows in dimensions.items()},
+              "slots": slot_list, "diagnostics": {k: sorted(set(v)) for k,v in diagnostics.items()},
+              "productionAuthorized": False, "publicationEligible": False}
+    capacity_index = {"scope": scope, "admitted": admitted, "components": components,
+                      "exposed_components": exposed_components, "base_consumed_components": base_consumed,
+                      "slots": slot_list}
+    return report, capacity_index
+
+
+def _reconcile_curriculum_capacity(targets, pools, contexts, groups, memberships, frozen,
+                                   index, inventory, scope, verify_inventory):
+    """Match independently authenticated, current eligible families to exact slots."""
+    return _reconcile_curriculum_capacity_detailed(
+        targets, pools, contexts, groups, memberships, frozen,
+        index, inventory, scope, verify_inventory)[0]
 
 
 def _curriculum_media_counts(rows):
@@ -2529,16 +2542,114 @@ def _curriculum_media_demand(branches, groups, pools, frozen, drafts=(), *,
     return report
 
 
-def _educational_horizon(requests, pools, frozen, base_total):
+_REQUIRED_TRANSFER_OBJECTIVES = {
+    "B2/N1": "Different readers, purpose or domain",
+    "C1/N1": "Expert-to-general-audience meaning variation",
+    "C2/K3": "Mixed specialists and non-specialists with audience adjustment",
+    "C2/T2": "Different relationships, stakes and cultural context",
+}
+_VALID_TRANSFER_DIMENSIONS = frozenset({
+    "audience", "purpose", "relationship", "stakes", "genre",
+    "communicative_demand", "register_audience",
+})
+_A2F_MINIMUM_FAMILIES = 2
+
+
+def _validate_transfer_condition(condition):
+    _require(
+        isinstance(condition, dict)
+        and condition.get("superficialTopicSubstitution") is False
+        and condition.get("changedDimension") in _VALID_TRANSFER_DIMENSIONS
+        and isinstance(condition.get("baselineCondition"), str)
+        and bool(condition["baselineCondition"].strip())
+        and isinstance(condition.get("changedCondition"), str)
+        and bool(condition["changedCondition"].strip())
+        and condition["baselineCondition"].strip().casefold()
+            != condition["changedCondition"].strip().casefold(),
+        "CURRICULUM_TRANSFER_CONDITION_SUPERFICIAL",
+    )
+
+
+def _media_bindings_for_mode(source_mode, slots_count, audio_turns=1):
+    modes = source_mode.split("+")
+    return {
+        "textSourceBindings": slots_count * sum(m in {"text", "structured_text"} for m in modes),
+        "audioSourceBindings": slots_count * modes.count("audio"),
+        "minimumAudioUtteranceBindings": slots_count * modes.count("audio") * audio_turns,
+        "imageSourceBindings": slots_count * modes.count("image"),
+    }
+
+
+def _project_independent_delta(pools, pool_context, delta_fn):
+    requests, meta = [], []
+    for p in pools:
+        if p["role"] != "independent":
+            continue
+        _, spec = pool_context[p["pool"]]
+        extra_b = delta_fn(p, spec)
+        _require(type(extra_b) is int and extra_b >= 0, "CURRICULUM_DELTA_INVALID")
+        requests.append({"pool": p["pool"], "role": "independent", "opportunities": extra_b,
+                         "opportunitiesPerFamily": 1, "eligibleFamilyIds": []})
+        meta.append((p, spec))
+    allocation = allocate_demand(requests, capacity_groups={})
+    add_base = add_res = 0
+    new_ind_base = new_ind_res = 0
+    media = Counter()
+    for (p, spec), row in zip(meta, allocation, strict=True):
+        extra_b = row["targetFamilies"]
+        nb = p["targetFamilies"] + extra_b
+        nr = ceil(nb / .9) - nb
+        extra_r = nr - p["reserveFamilies"]
+        add_base += extra_b
+        add_res += extra_r
+        new_ind_base += nb
+        new_ind_res += nr
+        modes = sorted({s["sourceMode"] for s in p["baseSlots"]})
+        _require(len(modes) == 1, "CURRICULUM_SOURCE_MODE_UNRESOLVED")
+        turns = (spec.get("audioSpecification") or {}).get("minimumTurnsPerAudioSourceBinding", 1)
+        media.update(_media_bindings_for_mode(modes[0], extra_b + extra_r, turns))
+    return {
+        "additionalBaseFamilies": add_base,
+        "additionalReserveFamilies": add_res,
+        "additionalFamilySlots": add_base + add_res,
+        "reconciledIndependentBaseFamilies": new_ind_base,
+        "reconciledIndependentReserveFamilies": new_ind_res,
+        "reconciledIndependentFamilySlots": new_ind_base + new_ind_res,
+        "additionalMediaSourceBindings": {
+            "textSourceBindings": media["textSourceBindings"],
+            "audioSourceBindings": media["audioSourceBindings"],
+            "minimumAudioUtteranceBindings": media["minimumAudioUtteranceBindings"],
+            "imageSourceBindings": media["imageSourceBindings"],
+        },
+    }
+
+
+def _candidate_binds_component(deps, known, frozen, memberships, spec, group_ref, member_id):
+    if group_ref not in frozen or member_id not in frozen[group_ref]:
+        return False
+    required = [frozen[group_ref][member_id], *memberships[group_ref]["prerequisites"]]
+    for support in spec["supportGroupRefs"]:
+        if support not in frozen:
+            return False
+        required.extend(frozen[support].values())
+        required.extend(memberships[support]["prerequisites"])
+    return all(deps.get(d["id"]) == d and known.get(d["id"], {}).get("role") == "Required"
+               for d in required)
+
+
+def _educational_horizon(requests, pools, frozen, base_total, *,
+                         pool_context=None, capacity_index=None):
     """Conditional fresh-evidence demand; never credit unverified stock or schedule SRS."""
     _require(isinstance(requests, list), "CURRICULUM_HORIZON_INVALID")
+    required_keys = {"pool", "groupRef", "memberId", "purpose", "opportunities", "rationale"}
+    optional_keys = {"transferCondition", "remediationRef", "reuseExposed", "delayWindowDays"}
     by_pool = {p["pool"]: p for p in pools if p["role"] == "independent"}
     seen, rows = set(), []
     by_purpose = Counter()
     additions = Counter()
     for request in requests:
-        _require(isinstance(request, dict) and set(request) ==
-                 {"pool", "groupRef", "memberId", "purpose", "opportunities", "rationale"},
+        _require(isinstance(request, dict)
+                 and required_keys <= set(request) <= (required_keys | optional_keys),
                  "CURRICULUM_HORIZON_INVALID")
         pool = by_pool.get(request["pool"])
         group, member, purpose = (request[k] for k in ("groupRef", "memberId", "purpose"))
@@ -2547,6 +2658,18 @@ def _educational_horizon(requests, pools, frozen, base_total):
                  and type(count) is int and count > 0
                  and isinstance(request["rationale"], str) and request["rationale"].strip()
                  and member in frozen.get(group, {}), "CURRICULUM_HORIZON_INVALID")
+        if "transferCondition" in request:
+            _require(purpose == "transfer", "CURRICULUM_HORIZON_INVALID")
+            _validate_transfer_condition(request["transferCondition"])
+        if "remediationRef" in request:
+            _require(purpose == "reassessment" and isinstance(request["remediationRef"], str)
+                     and bool(request["remediationRef"].strip()), "CURRICULUM_HORIZON_INVALID")
+        if "reuseExposed" in request:
+            _require(purpose == "reassessment", "CURRICULUM_HORIZON_INVALID")
+            _require(request["reuseExposed"] is False, "CURRICULUM_REASSESSMENT_EXPOSED_FORBIDDEN")
+        if "delayWindowDays" in request:
+            _require(purpose == "delayed" and type(request["delayWindowDays"]) is int
+                     and request["delayWindowDays"] > 0, "CURRICULUM_HORIZON_INVALID")
         slots = [s for s in pool["baseSlots"] if s["focusRef"] == group
                  and s["memberId"] in (None, member)]
         key = (pool["pool"], group, member, purpose)
@@ -2554,39 +2677,458 @@ def _educational_horizon(requests, pools, frozen, base_total):
         seen.add(key)
         modes = sorted({s["sourceMode"] for s in slots})
         _require(len(modes) == 1, "CURRICULUM_HORIZON_SOURCE_UNRESOLVED")
-        rows.append({**request, "member": deepcopy(frozen[group][member]),
-                     "sourceMode": modes[0], "compatibleStock": "NOT_VERIFIED"})
-    allocation = allocate_demand([
-        {"pool": str(n), "role": "independent", "opportunities": row["opportunities"],
-         "opportunitiesPerFamily": 1, "eligibleFamilyIds": []}
-        for n, row in enumerate(rows)], capacity_groups={})
-    for row, result in zip(rows, allocation, strict=True):
+        row = {**request, "member": deepcopy(frozen[group][member]),
+               "sourceMode": modes[0], "compatibleStock": "NOT_VERIFIED"}
+        if purpose == "transfer":
+            verified = "transferCondition" in request
+            row["transferConditionVerified"] = verified
+            row["transferClassification"] = ("GENUINE_CHANGED_COMMUNICATIVE_CONDITION" if verified
+                                             else "UNSPECIFIED_CONDITION")
+        elif purpose == "delayed":
+            row["exploratoryStudyWindowOnly"] = True
+            row["isProductionRequirement"] = False
+            row["isRuntimeSchedulingRule"] = False
+        rows.append(row)
+    alloc_requests = []
+    for n, row in enumerate(rows):
+        eligible = []
+        if capacity_index is not None:
+            components = capacity_index["components"]
+            excluded = capacity_index["exposed_components"] | capacity_index["base_consumed_components"]
+            fresh = []
+            for slot in capacity_index["slots"]:
+                if (slot["pool"] == row["pool"] and slot["phase"] == "base"
+                        and slot["groupRef"] == row["groupRef"]):
+                    for cid in slot["eligibleFamilyIds"]:
+                        if (slot["compatibleMemberIds"].get(cid) in (None, row["memberId"])
+                                and components[cid] not in excluded):
+                            fresh.append(cid)
+            eligible = sorted(set(fresh))
+        alloc_requests.append({
+            "pool": str(n), "role": "independent", "opportunities": row["opportunities"],
+            "opportunitiesPerFamily": 1, "eligibleFamilyIds": eligible,
+        })
+    allocation = allocate_demand(alloc_requests, capacity_groups=(
+        capacity_index["components"] if capacity_index is not None else {}))
+    for req_item, row, result in zip(alloc_requests, rows, allocation, strict=True):
         row["additionalBaseFamilies"] = result["targetFamilies"]
         additions[row["pool"]] += result["targetFamilies"]
         by_purpose[row["purpose"]] += result["targetFamilies"]
+        if capacity_index is not None:
+            components = capacity_index["components"]
+            fresh_opts = {components[cid] for cid in req_item["eligibleFamilyIds"]}
+            reused = list(result["reusedFamilyIds"])
+            scope = capacity_index["scope"]
+            row["freshCompatibleCapacity"] = len(fresh_opts)
+            row["admittedFreshReuse"] = len(reused)
+            row["admittedFreshFamilyIds"] = reused
+            row["genuineAdmittedFreshReuse"] = len(reused) if scope == "GENUINE" else 0
+            row["simulatedAdmittedFreshReuse"] = len(reused) if scope == "TEST_ONLY" else 0
+            row["missingFreshFamilies"] = (result["missingFamilies"] if scope == "GENUINE"
+                                           else result["targetFamilies"])
+            row["simulatedMissingFreshFamilies"] = (result["missingFamilies"] if scope == "TEST_ONLY"
+                                                    else result["targetFamilies"])
     reserve = 0
     reserve_by_pool = {}
+    media = Counter()
     for name, count in additions.items():
         pool = by_pool[name]
         base = pool["targetFamilies"] + count
         extra = ceil(base / .9) - base - pool["reserveFamilies"]
         reserve_by_pool[name] = extra
         reserve += extra
+        pool_modes = sorted({r["sourceMode"] for r in rows if r["pool"] == name})
+        turns = ((pool_context[name][1].get("audioSpecification") or {}).get(
+            "minimumTurnsPerAudioSourceBinding", 1)
+            if pool_context and name in pool_context else 1)
+        for r in rows:
+            if r["pool"] == name:
+                media.update(_media_bindings_for_mode(r["sourceMode"], r["additionalBaseFamilies"], turns))
+        media.update(_media_bindings_for_mode(pool_modes[0], extra, turns))
     additional = sum(additions.values())
     return {"status": "CONDITIONAL_OWNER_HORIZON_NOT_ADOPTED", "requests": rows,
             "additionalBaseFamiliesByPurpose": dict(by_purpose),
             "additionalBaseFamilies": additional,
             "additionalReserveFamilies": reserve,
             "additionalReserveFamiliesByPool": reserve_by_pool,
+            "additionalMediaSourceBindings": {
+                "textSourceBindings": media["textSourceBindings"],
+                "audioSourceBindings": media["audioSourceBindings"],
+                "minimumAudioUtteranceBindings": media["minimumAudioUtteranceBindings"],
+                "imageSourceBindings": media["imageSourceBindings"],
+            },
             "conditionalTotalFamilySlots": base_total + additional + reserve,
             "actualRemainingFamilies": None, "scheduledRetrieval": "NOT_INVENTORY_DEMAND",
+            "reserveSatisfiesHorizon": False, "exposedFamilySatisfiesHorizon": False,
             "productionAuthorized": False}
+
+
+def _reconcile_attainment_claims(attainment_claims, expanded_pools, pool_context, groups,
+                                 memberships, frozen, capacity_index):
+    _require(isinstance(attainment_claims, list), "CURRICULUM_ATTAINMENT_CLAIMS_INVALID")
+    by_pool = {p["pool"]: p for p in expanded_pools}
+    seen_claims = set()
+    scope = capacity_index["scope"]
+    admitted = capacity_index["admitted"]
+    components_map = capacity_index["components"]
+    exposed_components = capacity_index["exposed_components"]
+    slots_by_pool = {}
+    for slot in capacity_index["slots"]:
+        slots_by_pool.setdefault(slot["pool"], []).append(slot)
+    reports = []
+    for claim in attainment_claims:
+        _require(isinstance(claim, dict), "CURRICULUM_ATTAINMENT_CLAIM_INVALID")
+        claim_id = claim.get("claimId")
+        pool_name = claim.get("pool")
+        objective = claim.get("objective")
+        comps = claim.get("components")
+        _require(isinstance(claim_id, str) and bool(claim_id.strip()) and claim_id not in seen_claims,
+                 "CURRICULUM_ATTAINMENT_CLAIM_INVALID")
+        seen_claims.add(claim_id)
+        pool_obj = by_pool.get(pool_name)
+        _require(pool_obj is not None and pool_obj["role"] == "independent",
+                 "CURRICULUM_ATTAINMENT_POOL_NOT_DETERMINISTIC_INDEPENDENT")
+        entry, spec = pool_context[pool_name]
+        _require(objective == entry["objective"] and isinstance(comps, list) and bool(comps),
+                 "CURRICULUM_ATTAINMENT_CLAIM_INVALID")
+        seen_comp_ids = set()
+        comp_by_id = {}
+        for comp in comps:
+            _require(isinstance(comp, dict)
+                     and isinstance(comp.get("componentId"), str) and bool(comp["componentId"].strip())
+                     and comp["componentId"] not in seen_comp_ids
+                     and comp.get("groupRef") in spec["primaryGroupRefs"],
+                     "CURRICULUM_ATTAINMENT_COMPONENT_INVALID")
+            seen_comp_ids.add(comp["componentId"])
+            mid = comp.get("memberId")
+            if comp["groupRef"] in frozen and mid is not None:
+                _require(mid in frozen[comp["groupRef"]], "CURRICULUM_ATTAINMENT_COMPONENT_INVALID")
+            comp_by_id[comp["componentId"]] = comp
+        membership_resolved = all(
+            c["groupRef"] in frozen and c.get("memberId") is not None for c in comps)
+
+        packing = claim.get("packingFamilies")
+        if packing is not None:
+            _require(isinstance(packing, list) and bool(packing), "CURRICULUM_A2F_PACKING_INSUFFICIENT")
+            seen_pack = set()
+            comp_pack_counts = Counter()
+            for pf in packing:
+                _require(isinstance(pf, dict)
+                         and isinstance(pf.get("packingId"), str) and bool(pf["packingId"].strip())
+                         and pf["packingId"] not in seen_pack
+                         and isinstance(pf.get("componentIds"), list) and bool(pf["componentIds"])
+                         and set(pf["componentIds"]) <= set(comp_by_id),
+                         "CURRICULUM_A2F_PACKING_INSUFFICIENT")
+                seen_pack.add(pf["packingId"])
+                for cid_ref in set(pf["componentIds"]):
+                    comp_pack_counts[cid_ref] += 1
+            _require(all(comp_pack_counts[cid_ref] >= _A2F_MINIMUM_FAMILIES for cid_ref in comp_by_id),
+                     "CURRICULUM_A2F_PACKING_INSUFFICIENT")
+            required_claim_families = len(packing)
+        else:
+            required_claim_families = _A2F_MINIMUM_FAMILIES * len(comps)
+
+        transfer_required = (entry["objective"] in _REQUIRED_TRANSFER_OBJECTIVES
+                             or bool(claim.get("transferRequired")))
+        transfer_verified = None
+        if transfer_required:
+            if claim.get("transferCondition") is not None:
+                _validate_transfer_condition(claim["transferCondition"])
+                transfer_verified = True
+            else:
+                transfer_verified = False
+
+        base_slots = [s for s in slots_by_pool.get(pool_name, ()) if s["phase"] == "base"]
+        stock_cov = claim.get("stockComponentCoverage", {})
+        _require(isinstance(stock_cov, dict), "CURRICULUM_ATTAINMENT_CLAIM_INVALID")
+        comp_exposure = {cid_ref: set() for cid_ref in comp_by_id}
+        comp_candidates = {cid_ref: [] for cid_ref in comp_by_id}
+        pool_eligible_cids = set()
+        stock_diagnostics = {}
+        all_base_cids = sorted({cid for slot in base_slots for cid in slot["eligibleFamilyIds"]})
+        for cid in all_base_cids:
+            if cid not in admitted or components_map[cid] in exposed_components:
+                continue
+            admission, _, core, _, _ = admitted[cid]
+            draft = admission["snapshot"]["draft"]
+            known = {b["ref"]["id"]: b for b in core["knowledgeBindings"]}
+            deps = {d["id"]: d for d in draft["dependencies"]}
+            if cid in stock_cov:
+                target_comps = stock_cov[cid]
+                if (not isinstance(target_comps, list) or not target_comps
+                        or not set(target_comps) <= set(comp_by_id)
+                        or not all(_candidate_binds_component(
+                            deps, known, frozen, memberships, spec,
+                            comp_by_id[cr]["groupRef"], comp_by_id[cr].get("memberId"))
+                            for cr in target_comps)):
+                    stock_diagnostics[cid] = "CURRICULUM_A2F_STOCK_COMPONENT_MISMATCH"
+                    continue
+                pool_eligible_cids.add(cid)
+                for cr in set(target_comps):
+                    comp_exposure[cr].add(components_map[cid])
+                    comp_candidates[cr].append(cid)
+            else:
+                matched_any = False
+                for slot in base_slots:
+                    if cid not in slot["eligibleFamilyIds"]:
+                        continue
+                    for c in comps:
+                        if (slot["groupRef"] == c["groupRef"] and c.get("memberId") is not None
+                                and slot["compatibleMemberIds"].get(cid) == c["memberId"]):
+                            matched_any = True
+                            comp_exposure[c["componentId"]].add(components_map[cid])
+                            if cid not in comp_candidates[c["componentId"]]:
+                                comp_candidates[c["componentId"]].append(cid)
+                if matched_any:
+                    pool_eligible_cids.add(cid)
+
+        comp_results = []
+        for c in comps:
+            cid_ref = c["componentId"]
+            distinct = len(comp_exposure[cid_ref])
+            comp_results.append({
+                "componentId": cid_ref,
+                "groupRef": c["groupRef"],
+                "memberId": c.get("memberId"),
+                "membershipResolved": c["groupRef"] in frozen and c.get("memberId") is not None,
+                "requiredMinimumFamilies": _A2F_MINIMUM_FAMILIES,
+                "distinctIndependentFamilies": distinct,
+                "missingIndependentFamilies": max(0, _A2F_MINIMUM_FAMILIES - distinct) if membership_resolved else None,
+                "a2fComponentMet": membership_resolved and distinct >= _A2F_MINIMUM_FAMILIES,
+                "admittedCandidateIds": sorted(comp_candidates[cid_ref]),
+                "distinctCapacityComponentIds": sorted(comp_exposure[cid_ref]),
+            })
+
+        a2f_met = (membership_resolved and all(r["a2fComponentMet"] for r in comp_results)
+                   and (not transfer_required or transfer_verified is True))
+
+        if membership_resolved:
+            existing_claim_slots = sum(
+                1 for s in pool_obj["baseSlots"]
+                if any(s["focusRef"] == c["groupRef"] and s["memberId"] in (None, c["memberId"]) for c in comps))
+            other_slots = max(0, pool_obj["targetFamilies"] - existing_claim_slots)
+            reconciled_base = max(pool_obj["targetFamilies"], other_slots + required_claim_families)
+            additional_base = reconciled_base - pool_obj["targetFamilies"]
+            reconciled_total = ceil(reconciled_base / .9)
+            additional_reserve = (reconciled_total - reconciled_base) - pool_obj["reserveFamilies"]
+            alloc_res, = allocate_demand([{
+                "pool": pool_name, "role": "independent", "opportunities": reconciled_base,
+                "opportunitiesPerFamily": 1, "eligibleFamilyIds": sorted(pool_eligible_cids),
+            }], capacity_groups=components_map)
+            pool_modes = sorted({s["sourceMode"] for s in pool_obj["baseSlots"]})
+            _require(len(pool_modes) == 1, "CURRICULUM_SOURCE_MODE_UNRESOLVED")
+            turns = (spec.get("audioSpecification") or {}).get("minimumTurnsPerAudioSourceBinding", 1)
+            add_media = _media_bindings_for_mode(pool_modes[0], additional_base + additional_reserve, turns)
+            shortage = max(0, required_claim_families - len({c for r in comp_results for c in r["distinctCapacityComponentIds"]}))
+        else:
+            reconciled_base = additional_base = additional_reserve = reconciled_total = None
+            alloc_res = None
+            add_media = None
+            shortage = None
+
+        reports.append({
+            "claimId": claim_id,
+            "pool": pool_name,
+            "objective": objective,
+            "recipe": entry["recipe"],
+            "branch": entry["branch"],
+            "membershipResolved": membership_resolved,
+            "packingApplied": packing is not None,
+            "requiredClaimFamilies": required_claim_families if membership_resolved else None,
+            "exactFinalRequiredFamilies": reconciled_base,
+            "exactFinalAdditionalFamilies": additional_base,
+            "exactFinalAdditionalReserveFamilies": additional_reserve,
+            "exactFinalTotalPoolSlots": reconciled_total,
+            "additionalMediaSourceBindings": add_media,
+            "poolAllocation": alloc_res,
+            "components": comp_results,
+            "transferRequired": transfer_required,
+            "transferConditionVerified": transfer_verified,
+            "stockDiagnostics": stock_diagnostics,
+            "inventoryScope": scope,
+            "a2fMinimumSatisfied": a2f_met if scope == "GENUINE" else False,
+            "genuineA2FMinimumSatisfied": a2f_met if scope == "GENUINE" else False,
+            "simulatedA2FMinimumSatisfied": a2f_met if scope == "TEST_ONLY" else False,
+            "genuineRemainingShortage": shortage if scope == "GENUINE" else None,
+            "simulatedRemainingShortage": shortage if scope == "TEST_ONLY" else None,
+            "a2fIsNecessaryMinimumNotAutomaticSufficiency": True,
+            "attainmentActivated": False,
+            "sufficiencyEstablished": False,
+            "productionAuthorized": False,
+            "publicationEligible": False,
+        })
+    return reports
+
+
+def _reconcile_policy_demand(targets, branches, groups, floor_pools, floor_quantities,
+                             expanded, pool_context, capacity_report,
+                             attainment_claims_report, horizon_report, unresolved_groups):
+    recommended = [b for b in branches if b["targetSpecification"]["recommended"]]
+    by_obj = {}
+    for b in recommended:
+        obj = b["objective"]
+        spec = b["targetSpecification"]
+        entry = by_obj.setdefault(obj, {
+            "competency": obj.split("/", 1)[1].rstrip("ab"),
+            "cell": obj.rstrip("ab"),
+            "closedRecommendedBranches": 0,
+            "openRecommendedBranches": 0,
+            "independentPools": [],
+            "selfReviewPools": [],
+            "transferPolicy": ("REQUIRED" if obj in _REQUIRED_TRANSFER_OBJECTIVES
+                               else "SEPARATELY_REPORTED"),
+            "delayedRetentionPolicy": "SEPARATELY_REPORTED",
+        })
+        if spec["mode"] == "closed":
+            entry["closedRecommendedBranches"] += 1
+            entry["independentPools"].extend(
+                p["pool"] for p in spec["rolePools"] if p["role"] == "independent")
+        elif spec["mode"] == "self_review":
+            entry["openRecommendedBranches"] += 1
+            entry["selfReviewPools"].extend(
+                p["pool"] for p in spec["rolePools"] if p["role"] == "self_review")
+    closed_only = sum(1 for v in by_obj.values() if v["closedRecommendedBranches"] and not v["openRecommendedBranches"])
+    mixed = sum(1 for v in by_obj.values() if v["closedRecommendedBranches"] and v["openRecommendedBranches"])
+    open_only = sum(1 for v in by_obj.values() if not v["closedRecommendedBranches"] and v["openRecommendedBranches"])
+
+    floor_context = {p["pool"]: (b, b["targetSpecification"]) for b in recommended
+                     for p in b["targetSpecification"]["rolePools"]}
+    unpacked_req_dist = _project_independent_delta(
+        floor_pools, floor_context,
+        lambda p, spec: len(spec["requiredIndependentDistinctionRefs"]))
+    unpacked_all_uses = _project_independent_delta(
+        floor_pools, floor_context,
+        lambda p, spec: len(p["baseSlots"]))
+    reassess_expanded = (
+        _project_independent_delta(
+            expanded, pool_context,
+            lambda p, spec: sum(1 for s in p["baseSlots"]
+                                if s["focusRef"] not in spec["representativeIndependentGroupRefs"]
+                                or s["memberId"] is None))
+        if expanded is not None else None
+    )
+
+    transfer_details = {}
+    for obj in sorted(_REQUIRED_TRANSFER_OBJECTIVES):
+        info = by_obj.get(obj, {"independentPools": [], "selfReviewPools": []})
+        transfer_details[obj] = {
+            "requirement": _REQUIRED_TRANSFER_OBJECTIVES[obj],
+            "closedIndependentPools": sorted(info["independentPools"]),
+            "openSelfReviewPools": sorted(info["selfReviewPools"]),
+            "openResponseEvaluatorStatus": ("ASSESSMENT_NOT_VERIFIED" if info["selfReviewPools"]
+                                            else "NOT_APPLICABLE"),
+            "deterministicPoolFabricated": False,
+        }
+    sep_transfer = sorted(obj for obj in by_obj if obj not in _REQUIRED_TRANSFER_OBJECTIVES)
+
+    return {
+        "status": ("OWNER_ADOPTED_PLANNING_CONTRACT" if targets.adopted_product_revision
+                   else "HISTORICAL_R02_SCENARIO"),
+        "historicalR02GroupFloor": {
+            "all": dict(floor_quantities["all"]),
+            "byRole": dict(floor_quantities["byRole"]),
+            "independentPools": sum(1 for p in floor_pools if p["role"] == "independent"),
+            "selfReviewPools": sum(1 for p in floor_pools if p["role"] == "self_review"),
+            "practicePools": sum(1 for p in floor_pools if p["role"] == "practice"),
+            "requiredIndependentDistinctionRefs": sum(
+                len(b["targetSpecification"]["requiredIndependentDistinctionRefs"])
+                for b in recommended if b["targetSpecification"]["mode"] == "closed"),
+            "representativeIndependentGroupRefs": sum(
+                len(b["targetSpecification"]["representativeIndependentGroupRefs"])
+                for b in recommended if b["targetSpecification"]["mode"] == "closed"),
+        },
+        "coverageDistinctions": [
+            "knowledge_coverage",
+            "representative_independent_observations",
+            "complete_bounded_objective_attainment",
+            "full_competency_or_cefr_recognition",
+        ],
+        "objectiveCoverageSummary": {
+            "totalObjectives": len(by_obj),
+            "totalCells": len({v["cell"] for v in by_obj.values()}),
+            "closedOnlyCount": closed_only,
+            "mixedCount": mixed,
+            "openOnlyCount": open_only,
+            "byObjective": {k: by_obj[k] for k in sorted(by_obj)},
+        },
+        "mc02DeterministicAttainment": {
+            "policy": "MC-02_A2F",
+            "minimumIndependentFamiliesPerRequiredComponent": _A2F_MINIMUM_FAMILIES,
+            "naiveDoublingOfGroupFloorProhibited": True,
+            "knowledgeGroupIsAssessedComponent": False,
+            "multiComponentPackingPermitted": True,
+            "a2fIsNecessaryMinimumNotAutomaticSufficiency": True,
+            "attainmentActivated": False,
+            "sufficiencyEstablished": False,
+            "unpackedUpperBoundAtGroupFloor": {
+                "perRequiredDistinctionOnly": unpacked_req_dist,
+                "perAllIndependentGroupUses": unpacked_all_uses,
+            },
+            "exactFinalA2FQuantity": None,
+            "claims": attainment_claims_report,
+        },
+        "mc04TransferAndRetention": {
+            "requiredTransferObjectives": sorted(_REQUIRED_TRANSFER_OBJECTIVES),
+            "requiredTransferDetails": transfer_details,
+            "separatelyReportedTransferObjectives": sep_transfer,
+            "separatelyReportedTransferObjectiveCount": len(sep_transfer),
+            "delayedRetentionPolicy": "SEPARATELY_REPORTED_ALL_57",
+            "delayedRetentionObjectiveCount": len(by_obj),
+            "exploratoryRetentionWindowDays": [7, 14],
+            "exploratoryWindowIsProductionRequirement": False,
+            "exploratoryWindowIsRuntimeSchedulingRule": False,
+            "superficialTopicSubstitutionAccepted": False,
+        },
+        "reassessmentSensitivity": {
+            "status": "REPRODUCIBLE_SENSITIVITY_SCENARIO_NOT_MANDATORY_QUOTA",
+            "adoptedAsUniversalMandatoryQuota": False,
+            "reserveCountsAsReassessment": False,
+            "exposedRetryCountsAsReassessment": False,
+            "openSelfReviewExcluded": True,
+            "excludedSelfReviewPoolCount": sum(1 for p in floor_pools if p["role"] == "self_review"),
+            "groupFloorPerRequiredDistinction": unpacked_req_dist,
+            "groupFloorPerAllIndependentGroupUses": unpacked_all_uses,
+            "membershipExpandedPerRequiredComponent": reassess_expanded,
+            "explicitHorizonProvided": horizon_report is not None,
+        },
+        "sr0102ScheduledRetrieval": {
+            "scheduler": "FSRS_V6_DEFAULT_WEIGHTS",
+            "admissibleUnitScope": "N1-01:short_text:full_recall",
+            "defaultReviewBatch": 20,
+            "reviewBatchRange": [5, 50],
+            "desiredRetention": 0.90,
+            "initialNewUnitsPerDayAllowance": 5,
+            "learningStepsMinutes": [1, 10],
+            "relearningStepMinutes": 10,
+            "maxIntervalDays": 36500,
+            "intervalFuzzDuringValidation": False,
+            "multipliesUniqueInventoryDemand": False,
+            "additionalInventoryFamiliesFromSrs": 0,
+            "separateFromIndependentAssessmentDemand": True,
+        },
+        "demandAndStockSummary": {
+            "actualEligibleStock": None,
+            "genuineAdmittedReuse": (capacity_report["all"]["admittedReuse"]
+                                     if capacity_report and capacity_report["scope"] == "GENUINE" else 0),
+            "remainingProductionShortage": None,
+            "unresolvedMembershipGroupCount": len(unresolved_groups),
+            "exactFinalProductionQuantitiesResolved": False,
+            "locks": {
+                "attainmentActivated": False,
+                "productionAuthorized": False,
+                "publicationEligible": False,
+                "gate3Authorized": False,
+                "runtimeAiAssessment": "OFF",
+            },
+        },
+    }
 
 
 def reconcile_curriculum_targets(targets, *, memberships=None, ledger=None,
                                  inventory=(), inventory_scope="GENUINE", verify_inventory=None,
                                  briefs=(), schemas=None, lexical_schemas=None, test_only=False,
-                                 asset_admissions=(), verify_asset_use=None, educational_horizon=None):
+                                 asset_admissions=(), verify_asset_use=None, educational_horizon=None,
+                                 attainment_claims=None):
     """Recompute the R02 recommended group floor through REQ-09.
 
     Alternatives are separately specified, never added to current demand.
@@ -2688,7 +3230,11 @@ def reconcile_curriculum_targets(targets, *, memberships=None, ledger=None,
              "CURRICULUM_QUANTITY_PROJECTION_MISMATCH")
     report = {"authority": {"productRevision": targets.product_revision,
                            "factoryRevision": targets.factory_revision,
-                           "planSHA256": targets.plan_sha256},
+                           "planSHA256": targets.plan_sha256,
+                           **({"adoptedProductRevision": targets.adopted_product_revision,
+                               "adoptionFactoryRevision": targets.adoption_factory_revision,
+                               "adoptionSHA256": targets.adoption_sha256}
+                              if targets.adopted_product_revision else {})},
             "catalog": {"recipes": len(targets.authority.recipes),
                         "branches": sum(len(r.branches) for r in targets.authority.recipes.values()),
                         "pairs": len(pairs), "positiveBranches": len(branches), "groups": len(groups),
@@ -2704,10 +3250,15 @@ def reconcile_curriculum_targets(targets, *, memberships=None, ledger=None,
 
     _require(not inventory or memberships is not None, "CURRICULUM_MEMBERSHIP_INPUT_INVALID")
     _require(educational_horizon is None or memberships is not None, "CURRICULUM_HORIZON_MEMBERSHIP_REQUIRED")
+    _require(attainment_claims is None or memberships is not None, "CURRICULUM_ATTAINMENT_MEMBERSHIP_REQUIRED")
     _require(not briefs or (memberships is not None and schemas is not None and lexical_schemas is not None),
              "CURRICULUM_MEDIA_REPORT_INPUT_REQUIRED")
     _require(not asset_admissions or briefs, "CURRICULUM_MEDIA_REPORT_INPUT_REQUIRED")
     report["mediaDemand"] = {"groupFloor": _curriculum_media_demand(branches, groups, pools, {})}
+    expanded = None
+    pool_context = {}
+    capacity_report = None
+    claims_report = []
     if memberships is not None:
         _require(isinstance(memberships, dict) and set(memberships) <= set(groups)
                  and isinstance(ledger, dict) and state_valid(ledger),
@@ -2756,8 +3307,10 @@ def reconcile_curriculum_targets(targets, *, memberships=None, ledger=None,
         report["expandedQuantities"] = {"all": dict(expanded_counts),
             **{dim: {k: dict(v) for k,v in rows.items()} for dim, rows in expanded_dims.items()}}
         report["expandedAllocation"] = allocate_demand(expanded, capacity_groups={})
-        report["capacity"] = _reconcile_curriculum_capacity(targets, expanded, pool_context, groups,
-            memberships, frozen, index, inventory, inventory_scope, verify_inventory)
+        capacity_report, capacity_index = _reconcile_curriculum_capacity_detailed(
+            targets, expanded, pool_context, groups, memberships, frozen, index,
+            inventory, inventory_scope, verify_inventory)
+        report["capacity"] = capacity_report
         # Keep actual eligible inventory distinct from simulated admissions.
         # An independently admitted subset is not a complete inventory census.
         report["actualEligibleInventory"] = None
@@ -2782,7 +3335,11 @@ def reconcile_curriculum_targets(targets, *, memberships=None, ledger=None,
         report["expandedPools"] = expanded
         if educational_horizon is not None:
             report["educationalHorizon"] = _educational_horizon(
-                educational_horizon, expanded, frozen, expanded_counts["familySlots"])
+                educational_horizon, expanded, frozen, expanded_counts["familySlots"],
+                pool_context=pool_context, capacity_index=capacity_index)
+        if attainment_claims is not None:
+            claims_report = _reconcile_attainment_claims(
+                attainment_claims, expanded, pool_context, groups, memberships, frozen, capacity_index)
         report["unresolvedMembershipGroupRefs"] = sorted(instruction - set(frozen))
         report["membershipStatus"] = "UNRESOLVED" if report["unresolvedMembershipGroupRefs"] else "FROZEN_TEST_ONLY"
         report["requiredInstructionMemberBindingsAtPartialFloor"] = sum(
@@ -2828,4 +3385,8 @@ def reconcile_curriculum_targets(targets, *, memberships=None, ledger=None,
         report["mediaDemand"]["membershipExpanded"] = _curriculum_media_demand(
             branches, groups, expanded, frozen, materialized, asset_admissions=asset_admissions,
             verify_asset_use=verify_asset_use, test_only=test_only)
+    report["policyReconciliation"] = _reconcile_policy_demand(
+        targets, branches, groups, pools, quantities, expanded, pool_context,
+        capacity_report, claims_report, report.get("educationalHorizon"),
+        report["unresolvedMembershipGroupRefs"])
     return report

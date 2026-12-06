@@ -829,6 +829,34 @@ class RecoveryTests(unittest.TestCase):
         with self.assertRaises(ci.Blocked):
             ci.revision_targets(invalid, history)
 
+        reconcile_revision = "fedcba9876" * 4
+        reconcile_product = "1234567890" * 4
+        history.append(reconcile_revision)
+        self.target.update(curriculum_demand_reconciliation_from=reconcile_revision,
+                           curriculum_demand_reconciliation_pin="b" * 40,
+                           curriculum_demand_reconciliation_product_revision=reconcile_product)
+        reconciled = ci.revision_targets(self.target, history)
+        self.assertEqual([reconciled[k]["pin"] for k in history[:-1]],
+                         [image[k]["pin"] for k in history[:-1]])
+        self.assertTrue(all(not reconciled[k].get("curriculum_demand_reconciliation_active", False)
+                            for k in history[:-1]))
+        self.assertEqual(reconciled[reconcile_revision]["pin"], "b" * 40)
+        self.assertTrue(reconciled[reconcile_revision]["curriculum_demand_reconciliation_active"])
+        self.assertIn(reconcile_product, reconciled[reconcile_revision]["e02_product_revisions"])
+        declared = ci.historical_declared_pins(
+            {**self.target, "historical_pins": [[history[0], self.target["pin"]]]},
+            history, {v["pin"] for v in reconciled.values()})
+        self.assertEqual(declared, {k: v["pin"] for k, v in reconciled.items()})
+        for change in ({"curriculum_demand_reconciliation_from": image_revision},
+                       {"curriculum_demand_reconciliation_pin": "a" * 40},
+                       {"curriculum_demand_reconciliation_product_revision": self.target["curriculum_enforcement_product_revision"]}):
+            with self.assertRaises(ci.Blocked):
+                ci.revision_targets({**self.target, **change}, history)
+        invalid = dict(self.target)
+        invalid.pop("curriculum_demand_reconciliation_product_revision")
+        with self.assertRaises(ci.Blocked):
+            ci.revision_targets(invalid, history)
+
     def test_contract_gap_unverified_new_product_revision_blocks_execution(self):
         self.contract_gap_target()
         for product_history, expected in ((["b" * 40], "BLOCKED"),

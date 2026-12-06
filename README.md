@@ -240,3 +240,13 @@ consumer-specific use digests, and keeps unverified asset supply separate from
 ready specifications. Only independently authenticated, current exact-use
 admissions can reduce compatible asset shortfalls; TEST_ONLY admissions reduce
 simulated shortfalls only. No rendering or synthesis is performed.
+
+`bind_curriculum_targets` also accepts an optional Owner-adopted Product/Factory
+reconciliation artifact without altering immutable historical R02 replay.
+`reconcile_curriculum_targets`, `_educational_horizon` and `attainment_claims`
+reconcile approved `MC-01–MC-04` (A2F >= 2 independent families per required
+deterministic component with multi-component packing, required transfer on
+`B2/N1`/`C1/N1`/`C2/K3`/`C2/T2`, open self-review separation and `+1`
+reassessment sensitivity) and `SR-01/02` (FSRS retrieval reuse without
+multiplying unique inventory demand), while keeping attainment, production and
+publication locks closed.
