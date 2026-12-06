@@ -82,7 +82,11 @@ def compare_text_response(answer, response):
             def normalize(v):
                 # Approved only for explicitly unassessed orthographic formatting:
                 # no punctuation stripping inside the sentence or spelling edits.
-                v = " ".join(v.split()).replace("’", "'").casefold()
+                v = " ".join(v.split()).replace("’", "'")
+                # Current declared N2 formatting exemption is limited to
+                # initial case; preserve case in meaning-bearing proper names,
+                # acronyms and internal words. Historical K4 keys replay unchanged.
+                v = v[:1].lower() + v[1:] if answer.get("formattingNotAssessed") is True else v.casefold()
                 return v[:-1].rstrip() if v.endswith(".") else v
         else:
             raise ValueError
@@ -191,9 +195,153 @@ def compare_text_response(answer, response):
     return {"status": "key_match" if matched else "key_mismatch"}
 
 
+def _specific_feedback_selector_valid(answer, selector):
+    """A reviewed mapping must name an observable, nonaccepted response part."""
+    try:
+        kind, mode = answer["kind"], answer["mode"]
+        selected = selector["kind"]
+        fields = {"typed": {"value"}, "option": {"value"}, "blank": {"key", "value"},
+                  "position": {"key", "value"}, "sequence": {"index", "value"},
+                  "relation": {"key", "value"}, "dictation": {"response", "difference"}}
+        if set(selector) != {"kind"} | fields[selected]:
+            return False
+        value = selector.get("value")
+        if any(not isinstance(selector[k], str) or not selector[k].strip()
+               for k in ("value", "key", "response") if k in selector):
+            return False
+        if selected == "typed":
+            return (kind == "short_text" and answer.get("normalization") != "dictation_words"
+                    and compare_text_response(answer, value)["status"] == "key_mismatch")
+        if selected == "option":
+            return (kind == "choice" and mode in {"single", "multiple"}
+                    and value in answer["options"] and value not in answer["correctKeys"])
+        if selected == "position":
+            return (kind == "choice" and mode == "position_set" and value in answer["options"]
+                    and any(p["key"] == selector["key"] and p["correctOptionKey"] != value
+                            for p in answer["positions"]))
+        if selected == "blank":
+            if kind != "fill_blank" or answer.get("ambiguity") != "none":
+                return False
+            key = selector["key"]
+            blank = answer["blanks"][key]
+            if "acceptedResponseSets" in answer:
+                sets = reviewed_blank_sets(answer)
+                if sets is None:
+                    return False
+                accepted = [row[key] for row in sets]
+            elif any(b.get("contextAlternatives") for b in answer["blanks"].values()):
+                return False
+            else:
+                accepted = blank["acceptedValues" if mode == "typed" else "acceptedOptionIds"]
+            # Do not diagnose a locally accepted blank whose combination with
+            # other blanks is invalid. Use the original comparison semantics.
+            if mode == "typed":
+                local = {"kind":"short_text", "mode":"typed", "spelling":"strict",
+                         "normalization":answer["normalization"], "acceptedValues":accepted}
+                return compare_text_response(local, value)["status"] == "key_mismatch"
+            return mode in {"dropdown", "drag_drop"} and value in answer["options"] and value not in accepted
+        if selected == "sequence":
+            if kind != "matching_ordering" or mode != "ordering" or answer.get("relationMode") != "complete_order":
+                return False
+            i = selector["index"]
+            sequences = [answer["sequence"], *answer.get("alternativeSequences", [])]
+            return (type(i) is int and 0 <= i < len(answer["sequence"]) and value in answer["tokens"]
+                    and all(answer["tokens"][value] != answer["tokens"][seq[i]] for seq in sequences))
+        if selected == "relation":
+            return (kind == "matching_ordering" and mode == "matching" and answer.get("relationMode") == "pairing"
+                    and value in answer["tokens"] and any(r["from"] == selector["key"] and r["to"] != value
+                                                            for r in answer["relations"]))
+        if selected == "dictation":
+            if kind != "short_text" or answer.get("normalization") != "dictation_words":
+                return False
+            # The existing descriptive alignment uses the first reference
+            # when the response misses every key. With materially different
+            # accepted references, that alignment cannot establish a specific
+            # error against the learner's intended alternative.
+            if len({_dictation_words(v) for v in answer["acceptedValues"]}) != 1:
+                return False
+            result = compare_text_response(answer, selector["response"])
+            return (result["status"] == "key_mismatch"
+                    and selector["difference"] in result.get("wordDiff", ()))
+    except (KeyError, TypeError, ValueError, AttributeError, IndexError):
+        return False
+    return False
+
+
+def _feedback_mappings_valid(answer, rows, *, self_review, construct=None):
+    """Disjoint exact selectors; a single generic fallback is mandatory."""
+    if not isinstance(rows, list) or not rows:
+        return False
+    if self_review:
+        return (all(r["trigger"] == "self_review" and "selector" not in r for r in rows)
+                and Counter(r["criterion"] for r in rows) == Counter(answer["checklist"]))
+    if any(r["trigger"] != "key_mismatch" for r in rows):
+        return False
+    fallback = [r for r in rows if "selector" not in r]
+    if len(fallback) != 1 or (construct is not None and fallback[0]["criterion"] != construct):
+        return False
+    selectors = [r["selector"] for r in rows if "selector" in r]
+    if not all(_specific_feedback_selector_valid(answer, s) for s in selectors):
+        return False
+    # For dictation the example response is an authoring witness, not the
+    # observed mismatch identity. Two witnesses for the same diff overlap.
+    identities = [_hash({"kind": "dictation", "difference": s["difference"]})
+                  if s["kind"] == "dictation" else _hash(s) for s in selectors]
+    return len(set(identities)) == len(identities)
+
+
+def select_response_feedback(answer, response, feedback, *, evaluation=None, declared_criteria=()):
+    """Offline selection contract, not grading, eligibility or a runtime diagnosis.
+
+    The caller must independently admit the exact key/evaluation and actual
+    source conditions before using any selected row with a learner. A local
+    key comparison cannot establish those facts. Missing or contradictory
+    evaluation withholds correction. Self-review is explicitly learner-declared.
+    """
+    unavailable = {"status":"unavailable", "feedback":[]}
+    try:
+        kind = answer["kind"]
+        self_review = kind in {"extended_text", "speech_response"} or answer.get("reviewMode") == "self_review"
+        if not _feedback_mappings_valid(answer, feedback, self_review=self_review):
+            return unavailable
+        if self_review:
+            if (not isinstance(declared_criteria, (list, tuple))
+                    or not all(c in answer["checklist"] for c in declared_criteria)
+                    or len(set(declared_criteria)) != len(declared_criteria)):
+                return unavailable
+            # No objective error attribution, including for recorded speech.
+            if (evaluation is not None and evaluation != {"status":"unavailable"}
+                    and evaluation != compare_text_response(answer, response)):
+                return unavailable
+            return {"status":"self_review", "feedback":deepcopy(
+                [r for r in feedback if r["criterion"] in declared_criteria])}
+        result = compare_text_response(answer, response)
+        if evaluation != result or result["status"] not in {"key_match", "key_mismatch"}:
+            return unavailable
+        if result["status"] == "key_match":
+            return {"status":"key_match", "feedback":[]}
+        def observed(s):
+            kind = s["kind"]
+            if kind == "typed":
+                return response == s["value"]
+            if kind == "option":
+                return s["value"] in response
+            if kind in {"blank", "position", "relation"}:
+                return response.get(s["key"]) == s["value"]
+            if kind == "sequence":
+                return response[s["index"]] == s["value"]
+            if kind == "dictation":
+                return s["difference"] in result.get("wordDiff", ())
+            return False
+        specific = [r for r in feedback if "selector" in r and observed(r["selector"])]
+        return {"status":"key_mismatch", "feedback":deepcopy(specific or [r for r in feedback if "selector" not in r])}
+    except (KeyError, TypeError, ValueError, AttributeError, IndexError):
+        return unavailable
+
+
 # Roles are for direct educational use only. Lexical entry identities, source
 # observations and evidence records remain technical references.
-_INSTRUCTIONAL = frozenset(("sns", "frm", "fam", "mrf", "ety", "top", "con", "col", "eqv", "rel", "mwe"))
+_INSTRUCTIONAL = frozenset(("sns", "frm", "fam", "mrf", "ety", "top", "con", "col", "eqv", "rel"))
 _ROLES = frozenset(("Required", "Strongly Recommended", "Receptive Exposure", "Optional Enrichment"))
 
 
@@ -309,18 +457,34 @@ def _curriculum_member(dep, index, group=None):
         kind = group["knowledgeType"]
         prefix = dep["id"].split("_", 1)[0]
         operation = record.get("operationKind")
+        if prefix == "con":
+            sense_id = record.get("senseId")
+            if operation is None:
+                sense = index.get(sense_id) if isinstance(sense_id, str) else None
+                _require(isinstance(sense_id, str) and sense_id.startswith("sns_")
+                         and sense is not None and sense.get("_id") == sense_id
+                         and sense.get("lifecycleStatus") == "active"
+                         and type(sense.get("revision")) is int and sense["revision"] >= 1,
+                         "CURRICULUM_MEMBER_SENSE_INVALID")
+            else:
+                _require("senseId" not in record and record.get("constructionType") == "other",
+                         "CURRICULUM_MEMBER_TYPE_MISMATCH")
+        sense_bound_grammar = (prefix == "con" and operation is None
+                               and record.get("constructionType") in {
+                                   "valency", "prepositional", "phrasal_particle",
+                                   "clausal_complement", "infinitival_complement", "gerund_complement"})
         compatible = {
             "lexical": prefix in {"sns", "frm"},
             "semantic": prefix in {"sns", "rel", "eqv"},
             "collocation": prefix == "col",
-            "grammatical": prefix == "con" and operation == "grammar",
+            "grammatical": sense_bound_grammar or (prefix == "con" and operation == "grammar"),
             "morphological": prefix in {"mrf", "frm", "fam"},
             "phonological": prefix == "frm" or (prefix == "con" and operation == "phonological"),
             "orthographic": prefix == "frm" or (prefix == "con" and operation == "orthographic"),
-            "numerical": prefix in {"sns", "con"},
+            "numerical": prefix == "sns" or (prefix == "con" and operation == "numerical"),
             "discourse": prefix == "con" and operation == "discourse",
             "pragmatic": prefix == "con" and operation == "pragmatic",
-            "contextual": prefix in {"sns", "con"},
+            "contextual": prefix == "sns" or (prefix == "con" and operation == "contextual"),
         }
         _require(compatible.get(kind, False), "CURRICULUM_MEMBER_TYPE_MISMATCH")
     return record
@@ -388,20 +552,97 @@ def _expanded_curriculum_pool(pool, spec, groups, memberships, index):
             if not pending:
                 break
             slot = base_slots[i]
-            if slot["memberId"] is None and sum(s["focusRef"] == slot["focusRef"] for s in base_slots) > 1:
-                base_slots[i] = pending.pop(0)
-        _require(not pending, "CURRICULUM_MEMBER_SLOT_ASSIGNMENT_INVALID")
+            if slot["memberId"] is None and sum(
+                    (s["focusRef"], s["sourceMode"]) == (slot["focusRef"], slot["sourceMode"])
+                    for s in base_slots) > 1:
+                compatible = next((j for j, required in enumerate(pending)
+                                   if required["sourceMode"] == slot["sourceMode"]), None)
+                if compatible is not None:
+                    base_slots[i] = pending.pop(compatible)
+        # A spare in an incompatible source mode is not interchangeable.
+        base_slots.extend(pending)
     else:
         base_slots = slots
     reserve_count = ceil(len(base_slots) / .9) - len(base_slots)
-    templates = pool["reserveSlots"] or pool["baseSlots"]
-    reserve_slots = [{**templates[i % len(templates)], "memberId": None}
-                     for i in range(reserve_count)]
+    # Preserve the immutable reserve floor. Additional reserve follows actual
+    # expanded demand, not a repetition of the historical visual focus.
+    reserve_slots = [{**slot, "memberId": None} for slot in pool["reserveSlots"]]
+    base_modes = Counter(slot["sourceMode"] for slot in base_slots)
+    base_focuses = Counter((slot["sourceMode"], slot["focusRef"]) for slot in base_slots)
+    reserve_modes = Counter(slot["sourceMode"] for slot in reserve_slots)
+    reserve_focuses = Counter((slot["sourceMode"], slot["focusRef"]) for slot in reserve_slots)
+    while len(reserve_slots) < reserve_count:
+        mode = max(base_modes, key=lambda m: (base_modes[m] / (reserve_modes[m] + 1), m))
+        key = max((k for k in base_focuses if k[0] == mode),
+                  key=lambda k: (base_focuses[k] / (reserve_focuses[k] + 1), k))
+        reserve_slots.append({"focusRef": key[1], "sourceMode": mode, "memberId": None})
+        reserve_modes[mode] += 1
+        reserve_focuses[key] += 1
     return {**pool, "opportunities": len(base_slots) * pool["opportunitiesPerFamily"],
             "targetFamilies": len(base_slots), "missingFamilies": len(base_slots),
             "reserveFamilies": reserve_count, "targetWithReserve": len(base_slots) + reserve_count,
             "missingWithReserve": len(base_slots) + reserve_count,
             "baseSlots": base_slots, "reserveSlots": reserve_slots}
+
+
+def _consumer_metadata(brief, schemas, index, member, instruction):
+    """Check content-side conditions; semantic review, not schema, establishes suitability."""
+    metadata = brief.get("consumerMetadata")
+    _require(isinstance(metadata, dict), "CURRICULUM_CONSUMER_METADATA_REQUIRED")
+    _require(not schemas.consumer_metadata_errors(metadata), "CURRICULUM_CONSUMER_METADATA_INVALID")
+    _require(metadata["difficulty"]["level"] == brief["objective"][:2],
+             "CURRICULUM_DIFFICULTY_TARGET_MISMATCH")
+    conditions = metadata["assistance"]
+    if brief["role"] == "independent":
+        _require(not any(h["answerBearing"] for h in conditions["hints"]),
+                 "CURRICULUM_INDEPENDENT_ASSISTANCE_INVALID")
+    listening = metadata["listening"]
+    has_audio = any(source["modality"] == "audio" for source in brief["sourceInputs"])
+    _require((listening is not None) == has_audio, "CURRICULUM_LISTENING_CONDITION_INVALID")
+    if has_audio:
+        mode, plays = listening["mode"], listening["maxPlays"]
+        _require((mode != "first_listen" or plays == 1)
+                 and (mode != "repeatable" or plays is None or plays >= 2)
+                 and (mode != "model_practice" or brief["role"] != "independent"),
+                 "CURRICULUM_LISTENING_CONDITION_INVALID")
+    answer = brief["answer"]
+    self_review = brief["role"] == "self_review"
+    targets = {(row["groupRef"], row["memberId"], row["sourceDigest"], row["use"]) for row in instruction}
+    for feedback in metadata["feedback"]:
+        repair = feedback["remediation"]
+        _require((repair["groupRef"], repair["memberId"], repair["sourceDigest"], repair["operation"]) in targets,
+                 "CURRICULUM_REMEDIATION_BINDING_INVALID")
+    _require(_feedback_mappings_valid(answer, metadata["feedback"], self_review=self_review,
+                                     construct=brief["construct"]),
+             "CURRICULUM_FEEDBACK_CRITERION_INVALID")
+    for source in brief["sourceInputs"]:
+        content = source["content"]
+        if source["modality"] == "text" and content["kind"] == "text":
+            _require(" ".join(content["text"].split()).casefold() !=
+                     " ".join(brief["prompt"].split()).casefold(),
+                     "CURRICULUM_CUE_INSTRUCTION_DUPLICATE")
+    retrieval = metadata["retrieval"]
+    binding = None
+    if retrieval is not None:
+        sense = index.get(retrieval["senseId"])
+        _require(brief["recipe"] == "N1-01" and answer["kind"] == "short_text"
+                 and answer["mode"] == "typed" and not self_review
+                 and not conditions["hints"]
+                 and brief["family"].get("conditions") == "unassisted_closed"
+                 and sense is not None and retrieval["senseId"] == member["id"]
+                 and all(source["modality"] == "text" for source in brief["sourceInputs"]),
+                 "CURRICULUM_RETRIEVAL_INVALID")
+        # Stable semantic unit across compatible item revisions. Changed
+        # accepted answer conditions require compatibility review, not a
+        # fabricated scheduler event or a new lexical identity.
+        answer_conditions = {k: deepcopy(v) for k,v in answer.items()}
+        answer_conditions["acceptedValues"] = sorted(set(answer_conditions["acceptedValues"]))
+        binding = {"unitKey": _hash(retrieval), "unit": deepcopy(retrieval),
+                   "target": deepcopy(member),
+                   "answerConditionDigest": _hash({"answer": answer_conditions,
+                                                   "assistance": conditions}),
+                   "status": "REVIEW_REQUIRED"}
+    return deepcopy(metadata), binding
 
 
 def _curriculum_brief(b, targets, memberships, index, schemas, authority):
@@ -514,6 +755,7 @@ def _curriculum_brief(b, targets, memberships, index, schemas, authority):
                  and isinstance(exposure.get("historyDigest"), str)
                  and re.fullmatch(r"[0-9a-f]{64}", exposure["historyDigest"]),
                  "CURRICULUM_EXPOSURE_HISTORY_INVALID")
+    metadata, retrieval = _consumer_metadata(b, schemas, index, member, instruction)
     reviewed_membership = {k: deepcopy(memberships[k]) for k in [ref, *spec["supportGroupRefs"]]}
     return {"authority": {"productRevision": targets.product_revision,
                           "factoryRevision": targets.factory_revision, "planSHA256": targets.plan_sha256},
@@ -525,7 +767,8 @@ def _curriculum_brief(b, targets, memberships, index, schemas, authority):
                 ("branchConstraint", "inputConstraint", "evaluation", "independence", "remediation",
                  "learningContent", "modalities", "mode")},
             "curriculumContext": deepcopy(pair["curriculumTarget"]),
-            "learningContent": instruction, "exposureHistory": deepcopy(exposure), "semanticReview": "REQUIRED",
+            "learningContent": instruction, "exposureHistory": deepcopy(exposure),
+            "consumerMetadata": metadata, "retrievalBinding": retrieval, "semanticReview": "REQUIRED",
             "productionAuthorized": False, "evidenceScope": "TEST_ONLY"}
 
 
@@ -770,8 +1013,15 @@ def produce_text_cohort(briefs, *, ledger, lexical_schemas, schemas, authority, 
         else:
             _require((recipe, kind) in TEXT_BRANCHES and mode in _LEGACY_VARIANTS[kind]
                      and "qualificationScope" not in b, "DEFERRED_BRANCH")
-        _require(b["answer"].get("normalization") != "sentence_form" or
-                 (recipe=="K4-32" and kind=="short_text" and b["answer"].get("reviewMode")!="self_review"),
+        answer = b["answer"]
+        declared_sentence_format = (recipe in {"N2-08", "N2-09"} and curriculum is not None
+                                    and kind == "short_text"
+                                    and answer.get("formattingNotAssessed") is True
+                                    and answer.get("normalization") == "sentence_form")
+        _require(answer.get("normalization") != "sentence_form" or
+                 (recipe == "K4-32" and kind == "short_text" and answer.get("reviewMode") != "self_review")
+                 or declared_sentence_format, "NORMALIZATION_SCOPE_INVALID")
+        _require("formattingNotAssessed" not in answer or declared_sentence_format,
                  "NORMALIZATION_SCOPE_INVALID")
         _require(b["answer"].get("normalization") != "dictation_words" or
                  (recipe == "K1-16" and kind == "short_text" and expanded),
@@ -2185,10 +2435,64 @@ def _curriculum_media_demand(branches, groups, pools, frozen, drafts=(), *,
     return report
 
 
+def _educational_horizon(requests, pools, frozen, base_total):
+    """Conditional fresh-evidence demand; never credit unverified stock or schedule SRS."""
+    _require(isinstance(requests, list), "CURRICULUM_HORIZON_INVALID")
+    by_pool = {p["pool"]: p for p in pools if p["role"] == "independent"}
+    seen, rows = set(), []
+    by_purpose = Counter()
+    additions = Counter()
+    for request in requests:
+        _require(isinstance(request, dict) and set(request) ==
+                 {"pool", "groupRef", "memberId", "purpose", "opportunities", "rationale"},
+                 "CURRICULUM_HORIZON_INVALID")
+        pool = by_pool.get(request["pool"])
+        group, member, purpose = (request[k] for k in ("groupRef", "memberId", "purpose"))
+        count = request["opportunities"]
+        _require(pool is not None and purpose in {"reassessment", "transfer", "delayed"}
+                 and type(count) is int and count > 0
+                 and isinstance(request["rationale"], str) and request["rationale"].strip()
+                 and member in frozen.get(group, {}), "CURRICULUM_HORIZON_INVALID")
+        slots = [s for s in pool["baseSlots"] if s["focusRef"] == group
+                 and s["memberId"] in (None, member)]
+        key = (pool["pool"], group, member, purpose)
+        _require(bool(slots) and key not in seen, "CURRICULUM_HORIZON_INVALID")
+        seen.add(key)
+        modes = sorted({s["sourceMode"] for s in slots})
+        _require(len(modes) == 1, "CURRICULUM_HORIZON_SOURCE_UNRESOLVED")
+        rows.append({**request, "member": deepcopy(frozen[group][member]),
+                     "sourceMode": modes[0], "compatibleStock": "NOT_VERIFIED"})
+    allocation = allocate_demand([
+        {"pool": str(n), "role": "independent", "opportunities": row["opportunities"],
+         "opportunitiesPerFamily": 1, "eligibleFamilyIds": []}
+        for n, row in enumerate(rows)], capacity_groups={})
+    for row, result in zip(rows, allocation, strict=True):
+        row["additionalBaseFamilies"] = result["targetFamilies"]
+        additions[row["pool"]] += result["targetFamilies"]
+        by_purpose[row["purpose"]] += result["targetFamilies"]
+    reserve = 0
+    reserve_by_pool = {}
+    for name, count in additions.items():
+        pool = by_pool[name]
+        base = pool["targetFamilies"] + count
+        extra = ceil(base / .9) - base - pool["reserveFamilies"]
+        reserve_by_pool[name] = extra
+        reserve += extra
+    additional = sum(additions.values())
+    return {"status": "CONDITIONAL_OWNER_HORIZON_NOT_ADOPTED", "requests": rows,
+            "additionalBaseFamiliesByPurpose": dict(by_purpose),
+            "additionalBaseFamilies": additional,
+            "additionalReserveFamilies": reserve,
+            "additionalReserveFamiliesByPool": reserve_by_pool,
+            "conditionalTotalFamilySlots": base_total + additional + reserve,
+            "actualRemainingFamilies": None, "scheduledRetrieval": "NOT_INVENTORY_DEMAND",
+            "productionAuthorized": False}
+
+
 def reconcile_curriculum_targets(targets, *, memberships=None, ledger=None,
                                  inventory=(), inventory_scope="GENUINE", verify_inventory=None,
                                  briefs=(), schemas=None, lexical_schemas=None, test_only=False,
-                                 asset_admissions=(), verify_asset_use=None):
+                                 asset_admissions=(), verify_asset_use=None, educational_horizon=None):
     """Recompute the R02 recommended group floor through REQ-09.
 
     Alternatives are separately specified, never added to current demand.
@@ -2305,6 +2609,7 @@ def reconcile_curriculum_targets(targets, *, memberships=None, ledger=None,
 
 
     _require(not inventory or memberships is not None, "CURRICULUM_MEMBERSHIP_INPUT_INVALID")
+    _require(educational_horizon is None or memberships is not None, "CURRICULUM_HORIZON_MEMBERSHIP_REQUIRED")
     _require(not briefs or (memberships is not None and schemas is not None and lexical_schemas is not None),
              "CURRICULUM_MEDIA_REPORT_INPUT_REQUIRED")
     _require(not asset_admissions or briefs, "CURRICULUM_MEDIA_REPORT_INPUT_REQUIRED")
@@ -2381,6 +2686,9 @@ def reconcile_curriculum_targets(targets, *, memberships=None, ledger=None,
         # reported in the allocation/coverage sections, never silently mixed
         # into the immutable group-floor projection.
         report["expandedPools"] = expanded
+        if educational_horizon is not None:
+            report["educationalHorizon"] = _educational_horizon(
+                educational_horizon, expanded, frozen, expanded_counts["familySlots"])
         report["unresolvedMembershipGroupRefs"] = sorted(instruction - set(frozen))
         report["membershipStatus"] = "UNRESOLVED" if report["unresolvedMembershipGroupRefs"] else "FROZEN_TEST_ONLY"
         report["requiredInstructionMemberBindingsAtPartialFloor"] = sum(

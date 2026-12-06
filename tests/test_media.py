@@ -112,6 +112,15 @@ class MediaVerificationTests(unittest.TestCase):
         link.symlink_to(self.root / "sample.wav")
         self.assets[0] = asset(self.data, "link.wav")
         self.assertIn("MEDIA_PATH_UNSAFE", self.verify()["issues"])
+        with tempfile.TemporaryDirectory() as outside:
+            external = Path(outside) / "outside.wav"
+            external.write_bytes(self.data)
+            (self.root / "escape").symlink_to(outside, target_is_directory=True)
+            self.assets[0] = asset(self.data, "escape/outside.wav")
+            self.assertEqual(self.verify()["checks"]["integrity"], "FAIL")
+        # A real native path alias must not break containment comparisons.
+        self.assets[0] = asset(self.data)
+        self.assertEqual(_media_issues(self.assets, self.root), [])
 
     def test_source_key_revision_and_configuration_changes_invalidate_binding(self):
         binding = media_binding(self.assets, self.source, self.configuration)

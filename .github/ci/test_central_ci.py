@@ -785,6 +785,25 @@ class RecoveryTests(unittest.TestCase):
             with self.assertRaises(ci.Blocked):
                 ci.revision_targets({**self.target, **change}, history)
 
+        successor = "9012345678"*4
+        history.append(successor)
+        self.target.update(curriculum_contract_fix_from=successor, curriculum_contract_fix_pin="9"*40)
+        final = ci.revision_targets(self.target, history)
+        self.assertEqual([final[k]["pin"] for k in history[:-1]], [corrected[k]["pin"] for k in history[:-1]])
+        self.assertEqual(final[successor]["pin"], "9"*40)
+        self.assertTrue(final[successor]["curriculum_contract_fix_active"])
+        self.assertFalse(final[correction].get("curriculum_contract_fix_active",False))
+        declared = ci.historical_declared_pins(
+            {**self.target, "historical_pins": [[history[0], self.target["pin"]]]},
+            history, {v["pin"] for v in final.values()})
+        self.assertEqual(declared, {k:v["pin"] for k,v in final.items()})
+        for change in ({"curriculum_contract_fix_from":correction}, {"curriculum_contract_fix_pin":"8"*40}):
+            with self.assertRaises(ci.Blocked):
+                ci.revision_targets({**self.target, **change}, history)
+        invalid=dict(self.target); invalid.pop("curriculum_contract_fix_pin")
+        with self.assertRaises(ci.Blocked):
+            ci.revision_targets(invalid, history)
+
     def test_contract_gap_unverified_new_product_revision_blocks_execution(self):
         self.contract_gap_target()
         for product_history, expected in ((["b" * 40], "BLOCKED"),

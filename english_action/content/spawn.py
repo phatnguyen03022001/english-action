@@ -198,8 +198,9 @@ def _media_issues(assets: list[dict], root: Path) -> list[str]:
             errors.append("MEDIA_PATH_UNSAFE")
             continue
         try:
+            resolved_root = root.resolve(strict=True)
             resolved = path.resolve(strict=True)
-            if not resolved.is_relative_to(root) or not resolved.is_file():
+            if not resolved.is_relative_to(resolved_root) or not resolved.is_file():
                 raise ValueError("unsafe")
             if resolved.stat().st_size > _MAX_MEDIA_BYTES:
                 errors.append("MEDIA_RESOURCE_LIMIT")

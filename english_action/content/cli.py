@@ -23,6 +23,19 @@ def _path_safe(path: str, *, create_parent: bool = False) -> Path:
     absolute = Path(os.path.abspath(given))
     if not given.is_absolute() and not absolute.is_relative_to(Path.cwd()):
         raise ValueError("Unsafe state path: relative path escapes working directory")
+    # macOS exposes these three root-owned native aliases. Canonicalize
+    # only that first component, then inspect every real directory below it.
+    if sys.platform == "darwin" and len(absolute.parts) > 2:
+        alias = absolute.parts[1]
+        if alias in {"var", "tmp", "etc"}:
+            native = Path("/") / alias
+            expected = Path("/private") / alias
+            if native.is_symlink():
+                info = native.lstat()
+                target = Path(os.path.abspath(native.parent / os.readlink(native)))
+                if info.st_uid != 0 or target != expected:
+                    raise ValueError("Unsafe state path: unexpected macOS native alias")
+                absolute = expected.joinpath(*absolute.parts[2:])
     current = Path(absolute.anchor)
     components = absolute.parts[1:-1]
     for part in components:
@@ -41,12 +54,16 @@ def _path_safe(path: str, *, create_parent: bool = False) -> Path:
         if info.st_uid not in (os.getuid(), 0):
             raise ValueError("Unsafe state path: untrusted directory owner")
         mode = stat.S_IMODE(info.st_mode)
-        sticky_tmp = str(current) == "/tmp" and info.st_uid == 0 and mode & stat.S_ISVTX
+        sticky_boundaries = {Path("/tmp")}
+        if sys.platform == "darwin":
+            sticky_boundaries.add(Path("/private/tmp"))
+        sticky_tmp = current in sticky_boundaries and info.st_uid == 0 and mode & stat.S_ISVTX
         if mode & 0o022 and not sticky_tmp:
             raise ValueError("Unsafe state path: untrusted directory write permissions")
         if create_parent and part == ".draft" and (info.st_uid != os.getuid() or mode & 0o077):
             raise ValueError("Unsafe state path: .draft state root must be private 0700")
-    if create_parent and absolute.parent == Path("/tmp"):
+    if create_parent and (absolute.parent == Path("/tmp") or
+                          (sys.platform == "darwin" and absolute.parent == Path("/private/tmp"))):
         raise ValueError("Unsafe state path: create a private directory below /tmp")
     try:
         info = absolute.lstat()

@@ -176,8 +176,14 @@ def _response_check(record, state) -> None:
                 state.add("REVIEW_CHECKLIST_INVALID", record, "answer")
             ref = record["itemRef"]
             item = state.index.get((ref["targetKind"], ref["id"], ref["revision"]))
-            if answer.get("normalization") == "sentence_form" and (
-                    not isinstance(item,dict) or item.get("recipeCode")!="K4-32"):
+            recipe = item.get("recipeCode") if isinstance(item, dict) else None
+            declared_sentence_format = (recipe in {"N2-08", "N2-09"}
+                                        and ref["targetKind"] == "foundation_item"
+                                        and answer.get("formattingNotAssessed") is True
+                                        and answer.get("normalization") == "sentence_form")
+            if ((answer.get("normalization") == "sentence_form"
+                 and recipe != "K4-32" and not declared_sentence_format)
+                or ("formattingNotAssessed" in answer and not declared_sentence_format)):
                 state.add("NORMALIZATION_SCOPE_INVALID",record,"answer/normalization")
             if answer.get("normalization") == "dictation_words" and (
                     not isinstance(item, dict) or item.get("recipeCode") != "K1-16"

@@ -403,7 +403,7 @@ def _foundation_qa_findings(item, packet, evaluation, blind):
                               "knowledge":core["knowledgeBindings"],"role":packet["role"]},
               "responseConditions": {"response":core["response"],
                   "comparison":{k:answer[k] for k in ("normalization","spelling","wordCount",
-                      "ambiguity","optionReuse","minSelections","maxSelections","relationMode","reviewMode")
+                      "ambiguity","optionReuse","minSelections","maxSelections","relationMode","reviewMode","formattingNotAssessed")
                       if k in answer}}}
     if not all(finding(checks.get(k), v) for k,v in common.items()):
         return False
@@ -420,6 +420,14 @@ def _foundation_qa_findings(item, packet, evaluation, blind):
                     "mediaReconciliation", "exposureHistory"):
             if not finding(checks.get("curriculum:" + key), curriculum[key]):
                 return False
+        metadata = curriculum.get("consumerMetadata")
+        if metadata is None:
+            return False
+        for key, value in metadata.items():
+            if key != "version" and not finding(checks.get("consumer:" + key), value):
+                return False
+        if not finding(checks.get("curriculum:retrievalBinding"), curriculum["retrievalBinding"]):
+            return False
     shared = item["content"].get("sharedSources", [])
     media = item["content"].get("mediaSpecifications", [])
     if shared and not finding(checks.get("sharedSourceReview"), shared):
@@ -530,12 +538,15 @@ def _foundation_qa_findings(item, packet, evaluation, blind):
 def _foundation_claim_digests(item, packet):
     core, answer = item["content"]["item"], item["content"]["answerSpec"]
     # Bind material assertions and reviewed response alternatives separately.
-    return {**{"/content/curriculumContract/" + k: _hash(v)
+    metadata = item["content"].get("curriculumContract", {}).get("consumerMetadata", {})
+    return {**{"/content/curriculumContract/consumerMetadata/" + k: _hash(v)
+                for k, v in metadata.items() if k != "version"},
+            **{"/content/curriculumContract/" + k: _hash(v)
                 for k, v in item["content"].get("curriculumContract", {}).items()
                 if k in {"binding", "authority", "semanticTarget", "member", "membership",
                          "supportTargets", "prerequisites", "membershipDigest", "learningContent",
                          "evaluationCriteria", "curriculumContext", "mediaPreparation", "mediaReconciliation",
-                         "exposureHistory"}},
+                         "exposureHistory", "retrievalBinding"}},
             **{"/content/" + k: _hash(item["content"][k])
                 for k in ("sharedSources", "mediaSpecifications") if k in item["content"]},
             **({"/sourceModalities": _hash(packet["sourceModalities"])} if "sourceModalities" in packet else {}),
@@ -669,12 +680,30 @@ def prepare_foundation_text_review(snapshot, *, verify_snapshot):
               "productAuthority": snapshot["productAuthority"], "policyAuthority": snapshot["policyAuthority"]}
     if "curriculumContract" in draft:
         packet["curriculumContractDigest"] = _hash(draft["curriculumContract"])
+        metadata = draft["curriculumContract"].get("consumerMetadata")
+        if not isinstance(metadata, dict):
+            raise ValueError("CURRICULUM_CONSUMER_METADATA_REQUIRED")
+        packet["consumerConditions"] = {"level": metadata["difficulty"]["level"],
+                                        "listening": deepcopy(metadata["listening"])}
+        packet["consumerConditions"]["assistance"] = {
+            "reveal": metadata["assistance"]["reveal"],
+            "hintAnswerBearing": [h["answerBearing"] for h in metadata["assistance"]["hints"]]}
+
     if shared:
         packet["stimulus"]["sharedSources"] = shared
     if media:
         # Preparation review sees scripts and source specs, not keyed regions.
         packet["stimulus"]["mediaSpecifications"] = [
             {k:v for k,v in record.items() if k != "answerRegions"} for record in media]
+        if draft["recipe"] == "N3-14" and "curriculumContract" in draft:
+            # Planned prominence would reveal the proposed key without an
+            # audible stimulus. Preserve it in the exact editorial candidate,
+            # not in the blind challenge; keep the acoustic gate visible.
+            for record in packet["stimulus"]["mediaSpecifications"]:
+                if record["kind"] == "audio_source":
+                    record.pop("sourceCriticalCues", None)
+                    record["turns"] = [{k:v for k,v in turn.items() if k != "requiredCue"}
+                                       for turn in record["turns"]]
     if modes is not None:
         packet["sourceModalities"] = modes
     if "family" in draft:

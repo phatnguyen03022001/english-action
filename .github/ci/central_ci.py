@@ -259,6 +259,10 @@ def revision_targets(target, history):
     if media_fix_fields.intersection(target):
         if not media_fix_fields.issubset(target) or not curriculum_fields.issubset(target):
             raise Blocked("Incomplete curriculum media remediation adoption configuration")
+    contract_fix_fields = {"curriculum_contract_fix_from", "curriculum_contract_fix_pin"}
+    if contract_fix_fields.intersection(target):
+        if not contract_fix_fields.issubset(target) or not media_fix_fields.issubset(target):
+            raise Blocked("Incomplete current curriculum contract adoption configuration")
     if production_target_fields.intersection(target):
         if not production_target_fields.issubset(target) or not multimodal_fields.issubset(target):
             raise Blocked("Incomplete production target adoption configuration")
@@ -472,6 +476,14 @@ def revision_targets(target, history):
             raise Blocked("Curriculum media remediation adoption SHA or pin invalid")
         for sha in history[history.index(boundary):]:
             result[sha] = {**result[sha], "pin": pin, "curriculum_media_fix_active": True}
+    if contract_fix_fields.issubset(target):
+        boundary = valid_sha(target["curriculum_contract_fix_from"])
+        pin = valid_sha(target["curriculum_contract_fix_pin"])
+        if (boundary not in history or history.index(boundary) <= history.index(target["curriculum_media_fix_from"])
+                or pin == target["curriculum_media_fix_pin"]):
+            raise Blocked("Current curriculum contract adoption SHA or pin invalid")
+        for sha in history[history.index(boundary):]:
+            result[sha] = {**result[sha], "pin": pin, "curriculum_contract_fix_active": True}
     return result
 
 
@@ -531,7 +543,7 @@ def historical_declared_pins(target, history, public_history):
     if not isinstance(boundaries, list) or not boundaries:
         raise Blocked("Invalid historical pin boundaries")
     pairs = list(boundaries)
-    for name in ("e02", "e03", "e04", "e05", "int02", "int01", "int03", "contract_gap", "eligibility", "text_foundation", "text_foundation_audit", "shared_quality", "full_catalog", "multimodal", "production_target", "curriculum_enforcement", "curriculum_media_fix"):
+    for name in ("e02", "e03", "e04", "e05", "int02", "int01", "int03", "contract_gap", "eligibility", "text_foundation", "text_foundation_audit", "shared_quality", "full_catalog", "multimodal", "production_target", "curriculum_enforcement", "curriculum_media_fix", "curriculum_contract_fix"):
         if f"{name}_from" in target:
             pairs.append([target[f"{name}_from"], target.get(f"{name}_pin")])
     previous = -1
@@ -898,6 +910,10 @@ def verify(repo, sha, target, suite, token):
                              engine / "english_action" / "content" / "foundation_authority.py"):
                     if not path.is_file() or path.is_symlink() or path.parent.is_symlink():
                         raise Blocked("Required curriculum enforcement implementation unavailable; details redacted")
+            if target.get("curriculum_contract_fix_active"):
+                path = integration / "current_catalog_cases.py"
+                if not path.is_file() or path.is_symlink() or path.parent.is_symlink():
+                    raise Blocked("Required current R02 catalog fixtures unavailable; details redacted")
             for n, revision in enumerate(target["e02_product_revisions"]):
                 product = root / f"product-authority-{n}"
                 checkout("english", valid_sha(revision), product, token)
@@ -1004,7 +1020,7 @@ def verify(repo, sha, target, suite, token):
                             else 21 if args is e03_command or args is e04_command
                             else 23 if args is e05_command else 6 if args is int02_command
                             else 12 if args is int01_command else 18 if args is int03_command
-                            else 6 if args is eligibility_command else (30 if target.get("curriculum_media_fix_active") else 23) if args is curriculum_command else None),
+                            else 6 if args is eligibility_command else (44 if target.get("curriculum_contract_fix_active") else 30 if target.get("curriculum_media_fix_active") else 23) if args is curriculum_command else None),
         ) for args in commands]
         if counts:
             print(json.dumps({"repository": f"{CONFIG['owner']}/{repo}",

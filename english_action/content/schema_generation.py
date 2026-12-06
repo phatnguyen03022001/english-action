@@ -243,7 +243,7 @@ def generate_v2(v1: dict, reg: dict) -> dict:
     if kind == "construction":
         # Independent linguistic and discourse operations are constructions without
         # an invented lexical sense. Historical sense-bound records are unchanged.
-        result["properties"].update(operationKind={"enum": ["grammar", "pragmatic", "phonological", "orthographic", "discourse"]},
+        result["properties"].update(operationKind={"enum": ["grammar", "pragmatic", "phonological", "orthographic", "discourse", "numerical", "contextual"]},
                                     explanationVi=s)
         result["required"].remove("senseId")
         result["allOf"].append({

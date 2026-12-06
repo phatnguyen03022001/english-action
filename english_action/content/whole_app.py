@@ -96,6 +96,12 @@ class WholeAppSchemas:
             for area, schema in definitions.items()
         }
 
+    def consumer_metadata_errors(self, metadata: dict) -> list:
+        definition = self.validators["core"].schema["$defs"].get("foundationConsumerMetadata")
+        if definition is None:
+            raise ValueError("CURRICULUM_CONSUMER_SCHEMA_REQUIRED")
+        return list(self.validators["core"].evolve(schema=definition).iter_errors(metadata))
+
     def errors(self, record: dict) -> list:
         validator = self.validators[KINDS[record["kind"]]]
         return sorted(validator.iter_errors(record),
