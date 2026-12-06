@@ -50,6 +50,58 @@ class PrivateEvidenceTests(unittest.TestCase):
         self.assertEqual(initial["content"], scoped["content"])
         self.assertNotEqual(initial["documents"], scoped["documents"])
 
+    def test_published_readme_revision_preserves_only_lexical_fast_path(self):
+        # Synthetic reproduction of the bootstrap/published documentation
+        # mismatch. The actual immutable trees are verified separately.
+        base = {"README.md": REGULAR, "docs/foundation-text-catalog.md": REGULAR,
+                pe.LEDGER: REGULAR, "schemas/example.json": REGULAR,
+                "tools/example.py": REGULAR, "tests/integration/test_example.py": REGULAR}
+        modified = ("100644", "blob", B)
+        published = {**base, "README.md": modified,
+                     "docs/foundation-text-catalog.md": modified}
+        paths = ["data/candidates/test-only-a.json", "data/candidates/test-only-b.json"]
+        def fps(tree, additions=(), suite="content-quality"):
+            return pe.fingerprints(repo="english-content", suite=suite, target={"pin": A},
+                tree=tree, implementation="1"*64, environment="2"*64,
+                product_authority="3"*64, bootstrap=base, lexical_paths=additions)
+        initial = fps(published)
+        for additions in (paths[:1], paths):
+            with self.subTest(additions=len(additions)):
+                added = published | dict.fromkeys(additions, REGULAR)
+                self.assertTrue(pe.bounded_delta("english-content", published, added, additions))
+                self.assertEqual({g for g, v in fps(added, additions).items() if v != initial[g]},
+                                 {"content", "documents"})
+                self.assertEqual(fps(published, suite="spawn-draft"),
+                                 fps(added, additions, suite="spawn-draft"))
+        # README remains a real dependency, including its adopted pin.
+        pin_change = published | {"README.md": ("100644", "blob", C)}
+        self.assertFalse(pe.bounded_delta("english-content", published, pin_change, []))
+        self.assertEqual({g for g, v in fps(pin_change).items() if v != initial[g]},
+                         {"engine", "integration", "content", "documents"})
+        self.assertNotEqual(fps(published, suite="spawn-draft"), fps(pin_change, suite="spawn-draft"))
+        # Non-regular substitution or deletion must not qualify for the
+        # equivalence exception or for a bounded mixed delta.
+        variants = [{p: v for p, v in published.items() if p != "README.md"}]
+        variants.extend(published | {"README.md": entry} for entry in (
+            ("120000", "blob", B), ("100755", "blob", B), ("160000", "commit", B)))
+        for tree in variants:
+            with self.subTest(readme=tree.get("README.md")):
+                added = tree | {paths[0]: REGULAR}
+                self.assertFalse(pe.bounded_delta("english-content", published, added, paths[:1]))
+                self.assertNotEqual(fps(tree)["integration"], fps(added, paths[:1])["integration"])
+                self.assertNotEqual(initial["integration"], fps(tree)["integration"])
+        # Executable changes continue to disable the lexical exclusion.
+        for path in ("tools/example.py", "tests/integration/test_example.py", "schemas/example.json"):
+            with self.subTest(path=path):
+                tree = published | {path: modified}
+                added = tree | {paths[0]: REGULAR}
+                self.assertFalse(pe.bounded_delta("english-content", published, added, paths[:1]))
+                self.assertNotEqual(initial["integration"], fps(tree)["integration"])
+                self.assertNotEqual(fps(tree)["integration"], fps(added, paths[:1])["integration"])
+        normative = published | {"docs/foundation-text-catalog.md": ("100644", "blob", C)}
+        self.assertFalse(pe.bounded_delta("english-content", published, normative, []))
+        self.assertNotEqual(initial["integration"], fps(normative)["integration"])
+
     def test_ledger_schema_authority_environment_and_code_mutations_invalidate_obligations(self):
         p = self.module()
         base = {"data/state/candidates-state.json": REGULAR,
@@ -239,6 +291,8 @@ class ExecutionTests(unittest.TestCase):
             git("config", "commit.gpgsign", "false")
             synth_schemas(source / "schemas")
             for path, data in ((pe.LEDGER, json.dumps(blank_state())),
+                               ("README.md", "# TEST_ONLY bootstrap\n"),
+                               ("docs/foundation-text-catalog.md", "# TEST_ONLY catalog\n"),
                                ("docs/quality-stress-audit.md", "# Test\n")):
                 dest = source / path
                 dest.parent.mkdir(parents=True, exist_ok=True)
@@ -278,13 +332,17 @@ class ExecutionTests(unittest.TestCase):
                 before = time.monotonic()
                 with patch.object(ci, "grouped_command", side_effect=AssertionError("unnecessary integration")):
                     result = ci.verify_planned(plan, sys.executable, source, env, env,
-                                               [bad, bad, bad], bad, ["unused"], [("E02", [], 1)])
+                                               [bad, bad, bad], bad, ["unused"] * 6,
+                                               [("E02", ["unused"] * 8, 1)])
                 self.assertEqual(result, expected)
                 self.assertEqual({g for g, r in plan.receipts.items() if r["origin"] is None}, groups)
                 print("TEST_ONLY scope", result, "executed", len(groups), "reused",
                       sum(r["origin"] is not None for r in plan.receipts.values()),
                       "seconds", round(time.monotonic()-before, 3))
-            baseline(base, [])
+            (source / "README.md").write_text("# TEST_ONLY published routing\n")
+            (source / "docs/foundation-text-catalog.md").write_text("# TEST_ONLY corrected test count\n")
+            published = commit("TEST_ONLY published baseline")
+            baseline(published, [])
             batch_path = "data/candidates/test-only.json"
             dest = source / batch_path
             dest.parent.mkdir(parents=True, exist_ok=True)
@@ -293,11 +351,34 @@ class ExecutionTests(unittest.TestCase):
             dest.write_text(json.dumps(batch))
             head = commit("TEST_ONLY lexical addition")
             execute(head, "SCOPED_PASS", {"content", "documents"})
+            # A full request and missing trusted evidence must not reuse
+            # even an otherwise safely scoped lexical delta.
+            prior = context.prior.return_value
+            for full in (True, False):
+                with self.subTest(full=full):
+                    context.prior.return_value = prior if full else None
+                    plan = pe.SuitePlan(context, "english-content", head, target, suite, full=full)
+                    plan.prepare(sys.executable, source, env)
+                    self.assertTrue(all(plan.needs(g) for g in pe.group_names(suite)))
+            context.prior.return_value = prior
             baseline(head, [batch_path])
+            # Verify multiple distinct unapplied batches in one delta.
+            second_path = "data/candidates/test-only-b.json"
+            second = candidate("synthetic-test-only-second", batch="test-only-second")
+            second["records"][0]["sourceItemKey"] = "TEST_ONLY:2"
+            (source / second_path).write_text(json.dumps(second))
+            third_path = "data/candidates/test-only-c.json"
+            third = candidate("synthetic-test-only-third", batch="test-only-third")
+            third["records"][0]["sourceItemKey"] = "TEST_ONLY:3"
+            (source / third_path).write_text(json.dumps(third))
+            multi_head = commit("TEST_ONLY multiple lexical additions")
+            execute(multi_head, "SCOPED_PASS", {"content", "documents"})
+            all_paths = [batch_path, second_path, third_path]
+            baseline(multi_head, all_paths)
             (source / "docs/quality-stress-audit.md").write_text("# Test updated\n")
             doc_head = commit("TEST_ONLY documentation")
             execute(doc_head, "SCOPED_PASS", {"documents"})
-            baseline(doc_head, [batch_path])
+            baseline(doc_head, all_paths)
             context.api.status.reset_mock()
             execute(doc_head, "REUSED_VERIFIED", set())
             context.api.status.assert_not_called()

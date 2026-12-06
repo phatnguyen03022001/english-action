@@ -70,7 +70,14 @@ def fingerprints(*, repo, suite, target, tree, implementation, environment,
     # Current audited tests/tools use fixed candidate paths, not a glob of
     # candidate additions. Any executable/contract surface change disables
     # that exclusion. Ledger changes remain private integration inputs.
-    omitted = set(lexical_paths) if surface == original_surface else set()
+    # README is consumed by governance and pin checks: retain its full blob
+    # in every existing group input. Only its regular-file revision may
+    # differ for the fixed-candidate-path dependency audit comparison.
+    comparison_ignored = {"README.md"} if (regular(surface, "README.md")
+                                           and regular(original_surface, "README.md")) else set()
+    equivalent = (select(surface, lambda p: p not in comparison_ignored)
+                  == select(original_surface, lambda p: p not in comparison_ignored))
+    omitted = set(lexical_paths) if equivalent else set()
     integration = select(tree, lambda p: p not in FACTORY_DOCUMENTATION | omitted)
     if suite == "content-quality":
         return {
