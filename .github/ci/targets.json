@@ -63,6 +63,9 @@
       "curriculum_contract_fix_pin": "428c19e6afefbe9dd6a6c61331ce440b1971982c",
       "curriculum_image_semantic_from": "0eec4a828ede548cdd103d17faf67d581ac25d00",
       "curriculum_image_semantic_pin": "3ec89cd093f296fea8243b7a294a835056b3af64",
+      "curriculum_demand_reconciliation_from": "7b9d292abe6bea52f563027d19c90b002c2fdc0a",
+      "curriculum_demand_reconciliation_pin": "20b32e88d6b732543cd741e6944a04264683d902",
+      "curriculum_demand_reconciliation_product_revision": "7b1bd98e233247bb62a9ea41cbfe902f61772023",
       "historical_pins": [
         ["4e72321f5ab6b96f621925a8195ac69a550cfe6b", "c36ba2180346bdb7475154820332c5d04b941456"],
         ["830beabc80e7c5c7fda05c6b3ec673cf89ad0e76", "dbc99e56ec3e415629313c0d151db88bb58f9a20"],
