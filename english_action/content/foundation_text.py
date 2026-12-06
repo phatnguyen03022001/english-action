@@ -3537,26 +3537,23 @@ def _reconcile_claims_and_horizon(attainment_claims, educational_horizon, expand
     for h_idx, row in enumerate(horizon_rows):
         pool_name = row["pool"]
         h_entry, h_spec = pool_context[pool_name]
-        pool_unexposed_cids = set()
-        candidate_fresh = []
+        is_transfer = row["purpose"] == "transfer"
+        # A transfer baseline may already supply base/A2F capacity, but both
+        # sides must independently bind the exact requested frozen component.
+        # Only the changed side can supply additional, unconsumed capacity.
+        compatible_cids = set()
         for _, slot in slots_by_pool.get(pool_name, ()):
             if slot["phase"] == "base" and slot["groupRef"] == row["groupRef"]:
                 for cid in slot["eligibleFamilyIds"]:
-                    if cid in admitted and components_map[cid] not in exposed_components:
-                        pool_unexposed_cids.add(cid)
-                    if (slot["compatibleMemberIds"].get(cid) in (None, row["memberId"])
+                    if (slot["compatibleMemberIds"].get(cid) == row["memberId"]
                             and cid in admitted
-                            and components_map[cid] not in base_excluded):
-                        candidate_fresh.append(cid)
-            elif slot["phase"] == "base":
-                for cid in slot["eligibleFamilyIds"]:
-                    if cid in admitted and components_map[cid] not in exposed_components:
-                        pool_unexposed_cids.add(cid)
+                            and components_map[cid] not in (exposed_components if is_transfer else base_excluded)):
+                        compatible_cids.add(cid)
         g_ref = row["groupRef"]
         m_id = row["memberId"]
         md = _hash({r: memberships[r] for r in (g_ref, *h_spec["supportGroupRefs"])})
-        fresh_verified = []
-        for cid in sorted(set(candidate_fresh)):
+        component_verified = set()
+        for cid in sorted(compatible_cids):
             adm = admitted[cid]
             ok, _, _ = _verify_component_assessment_evidence(
                 cid, adm[0],
@@ -3566,18 +3563,20 @@ def _reconcile_claims_and_horizon(attainment_claims, educational_horizon, expand
                 verify_semantic_evidence=verify_semantic_evidence, now=now,
             )
             if ok:
-                fresh_verified.append(cid)
-        if row["purpose"] == "transfer":
+                component_verified.add(cid)
+        fresh_verified = {cid for cid in component_verified if components_map[cid] not in base_excluded}
+        if is_transfer:
             tr_pairs, tr_diags = _verify_transfer_evidence_pairs(
                 pool_name, h_entry["objective"], h_entry["recipe"], h_entry["branch"],
                 row.get("transferCondition"),
-                eligible_cids=pool_unexposed_cids | set(fresh_verified),
+                eligible_cids=component_verified,
                 admitted=admitted, components_map=components_map,
                 semantic_evidence=semantic_evidence, scope=scope,
                 verify_semantic_evidence=verify_semantic_evidence, now=now,
             )
             horizon_tr_pairs[h_idx] = tr_pairs
             horizon_tr_diags[h_idx] = tr_diags
+            fresh_verified.intersection_update(c_cid for _, c_cid, _ in tr_pairs)
         elig = sorted(fresh_verified)
         horizon_elig.append(elig)
         slot_name = f"horizon:{h_idx}"
