@@ -560,3 +560,376 @@ class CurriculumDemandReconciliationTests(unittest.TestCase):
         self.assertFalse(report["educationalHorizon"]["reserveSatisfiesHorizon"])
         self.assertEqual(report["policyReconciliation"]["sr0102ScheduledRetrieval"]["additionalInventoryFamiliesFromSrs"], 0)
         self.assertFalse(report["policyReconciliation"]["demandAndStockSummary"]["locks"]["attainmentActivated"])
+
+    def test_d01_packed_shortage_partial_stock_and_genuine_test_only_parity(self):
+        pool = "A1/N2:N2-06:fill_blank:independent"
+        md1 = self._mdigest("A1/N2:N2-06:g01", "A1/N2:N2-06:g03")
+        md2 = self._mdigest("A1/N2:N2-06:g02", "A1/N2:N2-06:g03")
+        comps = [
+            {"componentId": "c1", "groupRef": "A1/N2:N2-06:g01", "memberId": self.d1["id"]},
+            {"componentId": "c2", "groupRef": "A1/N2:N2-06:g02", "memberId": self.d2["id"]},
+        ]
+        packed = [
+            {"packingId": "p1", "componentIds": ["c1", "c2"]},
+            {"packingId": "p2", "componentIds": ["c1", "c2"]},
+        ]
+
+        for scope in ("GENUINE", "TEST_ONLY"):
+            c1_a = _admit_independent_item(
+                f"c1-a-{scope}", recipe="N2-06", branch="fill_blank", objective="A1/N2", pool=pool,
+                group_ref="A1/N2:N2-06:g01", member_id=self.d1["id"], deps=[self.d1, self.d3],
+                plan_sha=self.targets.plan_sha256, membership_digest=md1,
+                stimulus_family="d01-sa", solution_family="d01-sola", text="He ___ here.", slot=0, scope=scope,
+            )
+            c1_b = _admit_independent_item(
+                f"c1-b-{scope}", recipe="N2-06", branch="fill_blank", objective="A1/N2", pool=pool,
+                group_ref="A1/N2:N2-06:g01", member_id=self.d1["id"], deps=[self.d1, self.d3],
+                plan_sha=self.targets.plan_sha256, membership_digest=md1,
+                stimulus_family="d01-sb", solution_family="d01-solb", text="She ___ ready.", slot=0, scope=scope,
+            )
+            rep = foundation_text.reconcile_curriculum_targets(
+                self.targets, memberships=self.memberships, ledger=self.ledger,
+                inventory=[c1_a, c1_b], inventory_scope=scope, verify_inventory=lambda **kw: True,
+                attainment_claims=[{"claimId": "d01-packed", "pool": pool, "objective": "A1/N2",
+                                    "components": comps, "packingFamilies": packed}],
+            )["policyReconciliation"]["mc02DeterministicAttainment"]["claims"][0]
+            self.assertEqual(rep["components"][0]["distinctIndependentFamilies"], 2)
+            self.assertEqual(rep["components"][0]["missingIndependentFamilies"], 0)
+            self.assertEqual(rep["components"][1]["distinctIndependentFamilies"], 0)
+            self.assertEqual(rep["components"][1]["missingIndependentFamilies"], 2)
+            self.assertFalse(rep["genuineA2FMinimumSatisfied"])
+            self.assertFalse(rep["simulatedA2FMinimumSatisfied"])
+            if scope == "GENUINE":
+                self.assertEqual(rep["genuineRemainingShortage"], 2)
+                self.assertIsNone(rep["simulatedRemainingShortage"])
+            else:
+                self.assertEqual(rep["simulatedRemainingShortage"], 2)
+                self.assertEqual(rep["genuineRemainingShortage"], 2)
+
+        # Two genuinely compatible C1+C2 families satisfy both components cleanly
+        p_a = _admit_independent_item(
+            "p-a", recipe="N2-06", branch="fill_blank", objective="A1/N2", pool=pool,
+            group_ref="A1/N2:N2-06:g01", member_id=self.d1["id"], deps=[self.d1, self.d2, self.d3],
+            plan_sha=self.targets.plan_sha256, membership_digest=md1,
+            stimulus_family="pa-s", solution_family="pa-sol", text="He ___ and they ___.", slot=0,
+        )
+        p_b = _admit_independent_item(
+            "p-b", recipe="N2-06", branch="fill_blank", objective="A1/N2", pool=pool,
+            group_ref="A1/N2:N2-06:g01", member_id=self.d1["id"], deps=[self.d1, self.d2, self.d3],
+            plan_sha=self.targets.plan_sha256, membership_digest=md1,
+            stimulus_family="pb-s", solution_family="pb-sol", text="She ___ and we ___.", slot=0,
+        )
+        rep_full = foundation_text.reconcile_curriculum_targets(
+            self.targets, memberships=self.memberships, ledger=self.ledger,
+            inventory=[p_a, p_b], inventory_scope="GENUINE", verify_inventory=lambda **kw: True,
+            attainment_claims=[{
+                "claimId": "packed-ok", "pool": pool, "objective": "A1/N2",
+                "components": comps, "packingFamilies": packed,
+                "stockComponentCoverage": {"p-a": ["c1", "c2"], "p-b": ["c1", "c2"]},
+            }],
+        )["policyReconciliation"]["mc02DeterministicAttainment"]["claims"][0]
+        self.assertTrue(rep_full["genuineA2FMinimumSatisfied"])
+        self.assertEqual(rep_full["requiredClaimFamilies"], 2)
+        self.assertEqual(rep_full["genuineRemainingShortage"], 0)
+
+        # Partial compatible stock scenarios under packed obligations:
+        c1_only = _admit_independent_item(
+            "c1-only", recipe="N2-06", branch="fill_blank", objective="A1/N2", pool=pool,
+            group_ref="A1/N2:N2-06:g01", member_id=self.d1["id"], deps=[self.d1, self.d3],
+            plan_sha=self.targets.plan_sha256, membership_digest=md1,
+            stimulus_family="c1o-s", solution_family="c1o-sol", text="It ___ here.", slot=0,
+        )
+        c2_only = _admit_independent_item(
+            "c2-only", recipe="N2-06", branch="fill_blank", objective="A1/N2", pool=pool,
+            group_ref="A1/N2:N2-06:g02", member_id=self.d2["id"], deps=[self.d2, self.d3],
+            plan_sha=self.targets.plan_sha256, membership_digest=md2,
+            stimulus_family="c2o-s", solution_family="c2o-sol", text="They ___ there.", slot=1,
+        )
+        # 1 C1+C2 + 1 C1-only -> C1 has 2, C2 has 1 -> 1 packed family short
+        rep_part1 = foundation_text.reconcile_curriculum_targets(
+            self.targets, memberships=self.memberships, ledger=self.ledger,
+            inventory=[p_a, c1_only], inventory_scope="GENUINE", verify_inventory=lambda **kw: True,
+            attainment_claims=[{
+                "claimId": "packed-part-1", "pool": pool, "objective": "A1/N2",
+                "components": comps, "packingFamilies": packed,
+                "stockComponentCoverage": {"p-a": ["c1", "c2"], "c1-only": ["c1"]},
+            }],
+        )["policyReconciliation"]["mc02DeterministicAttainment"]["claims"][0]
+        self.assertEqual(rep_part1["genuineRemainingShortage"], 1)
+        self.assertFalse(rep_part1["genuineA2FMinimumSatisfied"])
+
+        # 1 C1+C2 alone -> C1 missing 1, C2 missing 1 -> 1 packed family covers both remaining deficits
+        rep_part2 = foundation_text.reconcile_curriculum_targets(
+            self.targets, memberships=self.memberships, ledger=self.ledger,
+            inventory=[p_a], inventory_scope="GENUINE", verify_inventory=lambda **kw: True,
+            attainment_claims=[{
+                "claimId": "packed-part-2", "pool": pool, "objective": "A1/N2",
+                "components": comps, "packingFamilies": packed,
+                "stockComponentCoverage": {"p-a": ["c1", "c2"]},
+            }],
+        )["policyReconciliation"]["mc02DeterministicAttainment"]["claims"][0]
+        self.assertEqual(rep_part2["genuineRemainingShortage"], 1)
+
+        # 1 C1-only + 1 C2-only -> C1 missing 1, C2 missing 1 -> 1 remaining packed C1+C2 obligation short
+        rep_part3 = foundation_text.reconcile_curriculum_targets(
+            self.targets, memberships=self.memberships, ledger=self.ledger,
+            inventory=[c1_only, c2_only], inventory_scope="GENUINE", verify_inventory=lambda **kw: True,
+            attainment_claims=[{
+                "claimId": "packed-part-3", "pool": pool, "objective": "A1/N2",
+                "components": comps, "packingFamilies": packed,
+                "stockComponentCoverage": {"c1-only": ["c1"], "c2-only": ["c2"]},
+            }],
+        )["policyReconciliation"]["mc02DeterministicAttainment"]["claims"][0]
+        self.assertEqual(rep_part3["genuineRemainingShortage"], 1)
+
+        # Unpacked (packing=None) with excess C1-only families cannot reduce C2 deficit (shortage == 2)
+        c1_extra1 = _admit_independent_item(
+            "c1-e1", recipe="N2-06", branch="fill_blank", objective="A1/N2", pool=pool,
+            group_ref="A1/N2:N2-06:g01", member_id=self.d1["id"], deps=[self.d1, self.d3],
+            plan_sha=self.targets.plan_sha256, membership_digest=md1,
+            stimulus_family="e1-s", solution_family="e1-sol", text="One ___.", slot=0,
+        )
+        c1_extra2 = _admit_independent_item(
+            "c1-e2", recipe="N2-06", branch="fill_blank", objective="A1/N2", pool=pool,
+            group_ref="A1/N2:N2-06:g01", member_id=self.d1["id"], deps=[self.d1, self.d3],
+            plan_sha=self.targets.plan_sha256, membership_digest=md1,
+            stimulus_family="e2-s", solution_family="e2-sol", text="Two ___.", slot=0,
+        )
+        rep_unpacked_c1 = foundation_text.reconcile_curriculum_targets(
+            self.targets, memberships=self.memberships, ledger=self.ledger,
+            inventory=[c1_only, p_b], inventory_scope="GENUINE", verify_inventory=lambda **kw: True,
+            attainment_claims=[{
+                "claimId": "unpacked-c1-4", "pool": pool, "objective": "A1/N2", "components": comps,
+            }],
+        )
+        # Build with 4 distinct C1-only items:
+        c1_0 = _admit_independent_item(
+            "c1-0", recipe="N2-06", branch="fill_blank", objective="A1/N2", pool=pool,
+            group_ref="A1/N2:N2-06:g01", member_id=self.d1["id"], deps=[self.d1, self.d3],
+            plan_sha=self.targets.plan_sha256, membership_digest=md1,
+            stimulus_family="u0-s", solution_family="u0-sol", text="Zero ___.", slot=0,
+        )
+        rep_unpacked_c1 = foundation_text.reconcile_curriculum_targets(
+            self.targets, memberships=self.memberships, ledger=self.ledger,
+            inventory=[c1_0, c1_only, c1_extra1, c1_extra2], inventory_scope="GENUINE",
+            verify_inventory=lambda **kw: True,
+            attainment_claims=[{"claimId": "unpacked-4c1", "pool": pool, "objective": "A1/N2", "components": comps}],
+        )["policyReconciliation"]["mc02DeterministicAttainment"]["claims"][0]
+        self.assertEqual(rep_unpacked_c1["genuineRemainingShortage"], 2)
+        self.assertEqual(rep_unpacked_c1["components"][0]["distinctIndependentFamilies"], 2)
+        self.assertEqual(rep_unpacked_c1["components"][1]["distinctIndependentFamilies"], 0)
+
+        # Unpacked claim with 2 verified multi-component C1+C2 families satisfies both without extra shortage
+        rep_unpacked_multi = foundation_text.reconcile_curriculum_targets(
+            self.targets, memberships=self.memberships, ledger=self.ledger,
+            inventory=[p_a, p_b], inventory_scope="GENUINE", verify_inventory=lambda **kw: True,
+            attainment_claims=[{
+                "claimId": "unpacked-multi", "pool": pool, "objective": "A1/N2", "components": comps,
+                "stockComponentCoverage": {"p-a": ["c1", "c2"], "p-b": ["c1", "c2"]},
+            }],
+        )["policyReconciliation"]["mc02DeterministicAttainment"]["claims"][0]
+        self.assertEqual(rep_unpacked_multi["genuineRemainingShortage"], 0)
+        self.assertTrue(rep_unpacked_multi["genuineA2FMinimumSatisfied"])
+
+        # Shared exposure between C1-only and C2-only cannot supply independent capacity for both simultaneously
+        c2_shared = _admit_independent_item(
+            "c2-shared", recipe="N2-06", branch="fill_blank", objective="A1/N2", pool=pool,
+            group_ref="A1/N2:N2-06:g02", member_id=self.d2["id"], deps=[self.d2, self.d3],
+            plan_sha=self.targets.plan_sha256, membership_digest=md2,
+            stimulus_family="c2sh-s", solution_family="c1o-sol", text="Shared sol ___.", slot=1,
+        )
+        rep_shared_cross = foundation_text.reconcile_curriculum_targets(
+            self.targets, memberships=self.memberships, ledger=self.ledger,
+            inventory=[c1_only, c2_shared], inventory_scope="GENUINE", verify_inventory=lambda **kw: True,
+            attainment_claims=[{
+                "claimId": "packed-shared-cross", "pool": pool, "objective": "A1/N2",
+                "components": comps, "packingFamilies": packed,
+                "stockComponentCoverage": {"c1-only": ["c1"], "c2-shared": ["c2"]},
+            }],
+        )["policyReconciliation"]["mc02DeterministicAttainment"]["claims"][0]
+        self.assertEqual(rep_shared_cross["genuineRemainingShortage"], 2)
+
+    def test_d02_shared_capacity_between_a2f_reassessment_and_concurrent_claims(self):
+        pool = "A1/N2:N2-06:fill_blank:independent"
+        md1 = self._mdigest("A1/N2:N2-06:g01", "A1/N2:N2-06:g03")
+        for scope in ("GENUINE", "TEST_ONLY"):
+            f1 = _admit_independent_item(
+                f"d02-1-{scope}", recipe="N2-06", branch="fill_blank", objective="A1/N2", pool=pool,
+                group_ref="A1/N2:N2-06:g01", member_id=self.d1["id"], deps=[self.d1, self.d3],
+                plan_sha=self.targets.plan_sha256, membership_digest=md1,
+                stimulus_family="d02-s1", solution_family="d02-sol1", text="He ___ A.", slot=0, scope=scope,
+            )
+            f2 = _admit_independent_item(
+                f"d02-2-{scope}", recipe="N2-06", branch="fill_blank", objective="A1/N2", pool=pool,
+                group_ref="A1/N2:N2-06:g01", member_id=self.d1["id"], deps=[self.d1, self.d3],
+                plan_sha=self.targets.plan_sha256, membership_digest=md1,
+                stimulus_family="d02-s2", solution_family="d02-sol2", text="She ___ B.", slot=0, scope=scope,
+            )
+            rep = foundation_text.reconcile_curriculum_targets(
+                self.targets, memberships=self.memberships, ledger=self.ledger,
+                inventory=[f1, f2], inventory_scope=scope, verify_inventory=lambda **kw: True,
+                attainment_claims=[{"claimId": "d02-claim", "pool": pool, "objective": "A1/N2",
+                                    "components": [{"componentId": "c1", "groupRef": "A1/N2:N2-06:g01", "memberId": self.d1["id"]}]}],
+                educational_horizon=[{
+                    "pool": pool, "groupRef": "A1/N2:N2-06:g01", "memberId": self.d1["id"],
+                    "purpose": "reassessment", "opportunities": 1, "reuseExposed": False,
+                    "rationale": "Exact D02 reassessment check.",
+                }],
+            )
+            c_rep = rep["policyReconciliation"]["mc02DeterministicAttainment"]["claims"][0]
+            h_row = rep["educationalHorizon"]["requests"][0]
+            self.assertEqual(c_rep["components"][0]["distinctIndependentFamilies"], 2)
+            self.assertEqual(h_row["freshCompatibleCapacity"], 0)
+            self.assertEqual(h_row["admittedFreshReuse"], 0)
+            self.assertEqual(h_row["genuineAdmittedFreshReuse"], 0)
+            self.assertEqual(h_row["simulatedAdmittedFreshReuse"], 0)
+            self.assertEqual(h_row["missingFreshFamilies"], 1)
+            self.assertEqual(h_row["simulatedMissingFreshFamilies"], 1)
+
+        # 3rd genuinely independent family satisfies reassessment
+        f1 = _admit_independent_item(
+            "d02g-1", recipe="N2-06", branch="fill_blank", objective="A1/N2", pool=pool,
+            group_ref="A1/N2:N2-06:g01", member_id=self.d1["id"], deps=[self.d1, self.d3],
+            plan_sha=self.targets.plan_sha256, membership_digest=md1,
+            stimulus_family="g-s1", solution_family="g-sol1", text="One ___.", slot=0,
+        )
+        f2 = _admit_independent_item(
+            "d02g-2", recipe="N2-06", branch="fill_blank", objective="A1/N2", pool=pool,
+            group_ref="A1/N2:N2-06:g01", member_id=self.d1["id"], deps=[self.d1, self.d3],
+            plan_sha=self.targets.plan_sha256, membership_digest=md1,
+            stimulus_family="g-s2", solution_family="g-sol2", text="Two ___.", slot=0,
+        )
+        f3 = _admit_independent_item(
+            "d02g-3", recipe="N2-06", branch="fill_blank", objective="A1/N2", pool=pool,
+            group_ref="A1/N2:N2-06:g01", member_id=self.d1["id"], deps=[self.d1, self.d3],
+            plan_sha=self.targets.plan_sha256, membership_digest=md1,
+            stimulus_family="g-s3", solution_family="g-sol3", text="Three ___.", slot=0,
+        )
+        rep_3 = foundation_text.reconcile_curriculum_targets(
+            self.targets, memberships=self.memberships, ledger=self.ledger,
+            inventory=[f1, f2, f3], inventory_scope="GENUINE", verify_inventory=lambda **kw: True,
+            attainment_claims=[{"claimId": "c-3", "pool": pool, "objective": "A1/N2",
+                                "components": [{"componentId": "c1", "groupRef": "A1/N2:N2-06:g01", "memberId": self.d1["id"]}]}],
+            educational_horizon=[{
+                "pool": pool, "groupRef": "A1/N2:N2-06:g01", "memberId": self.d1["id"],
+                "purpose": "reassessment", "opportunities": 1, "reuseExposed": False,
+                "rationale": "3rd family satisfies reassessment.",
+            }],
+        )
+        c_3 = rep_3["policyReconciliation"]["mc02DeterministicAttainment"]["claims"][0]
+        h_3 = rep_3["educationalHorizon"]["requests"][0]
+        self.assertEqual(h_3["freshCompatibleCapacity"], 1)
+        self.assertEqual(h_3["admittedFreshReuse"], 1)
+        self.assertEqual(h_3["missingFreshFamilies"], 0)
+        self.assertTrue(set(h_3["admittedFreshFamilyIds"]).isdisjoint(set(c_3["components"][0]["distinctCapacityComponentIds"])))
+
+        # 3rd family sharing solutionFamily with f2 cannot supply reassessment
+        f3_shared = _admit_independent_item(
+            "d02g-3-sh", recipe="N2-06", branch="fill_blank", objective="A1/N2", pool=pool,
+            group_ref="A1/N2:N2-06:g01", member_id=self.d1["id"], deps=[self.d1, self.d3],
+            plan_sha=self.targets.plan_sha256, membership_digest=md1,
+            stimulus_family="g-s4", solution_family="g-sol2", text="Four ___.", slot=0,
+        )
+        rep_3_sh = foundation_text.reconcile_curriculum_targets(
+            self.targets, memberships=self.memberships, ledger=self.ledger,
+            inventory=[f1, f2, f3_shared], inventory_scope="GENUINE", verify_inventory=lambda **kw: True,
+            attainment_claims=[{"claimId": "c-3sh", "pool": pool, "objective": "A1/N2",
+                                "components": [{"componentId": "c1", "groupRef": "A1/N2:N2-06:g01", "memberId": self.d1["id"]}]}],
+            educational_horizon=[{
+                "pool": pool, "groupRef": "A1/N2:N2-06:g01", "memberId": self.d1["id"],
+                "purpose": "reassessment", "opportunities": 1, "reuseExposed": False,
+                "rationale": "Shared exposure cannot satisfy reassessment.",
+            }],
+        )
+        self.assertEqual(rep_3_sh["educationalHorizon"]["requests"][0]["admittedFreshReuse"], 0)
+        self.assertEqual(rep_3_sh["educationalHorizon"]["requests"][0]["missingFreshFamilies"], 1)
+
+        # Two concurrent claims cannot double-count the same 2 compatible families
+        rep_concurrent = foundation_text.reconcile_curriculum_targets(
+            self.targets, memberships=self.memberships, ledger=self.ledger,
+            inventory=[f1, f2], inventory_scope="GENUINE", verify_inventory=lambda **kw: True,
+            attainment_claims=[
+                {"claimId": "conc-1", "pool": pool, "objective": "A1/N2",
+                 "components": [{"componentId": "c1", "groupRef": "A1/N2:N2-06:g01", "memberId": self.d1["id"]}]},
+                {"claimId": "conc-2", "pool": pool, "objective": "A1/N2",
+                 "components": [{"componentId": "c1", "groupRef": "A1/N2:N2-06:g01", "memberId": self.d1["id"]}]},
+            ],
+        )["policyReconciliation"]["mc02DeterministicAttainment"]["claims"]
+        self.assertTrue(rep_concurrent[0]["genuineA2FMinimumSatisfied"])
+        self.assertFalse(rep_concurrent[1]["genuineA2FMinimumSatisfied"])
+        self.assertEqual(rep_concurrent[1]["genuineRemainingShortage"], 2)
+
+        # A2F (2) + reassessment (1) + delayed (1) with 3 families -> reassessment=1, delayed missing=1
+        rep_multi_h = foundation_text.reconcile_curriculum_targets(
+            self.targets, memberships=self.memberships, ledger=self.ledger,
+            inventory=[f1, f2, f3], inventory_scope="GENUINE", verify_inventory=lambda **kw: True,
+            attainment_claims=[{"claimId": "c-mh", "pool": pool, "objective": "A1/N2",
+                                "components": [{"componentId": "c1", "groupRef": "A1/N2:N2-06:g01", "memberId": self.d1["id"]}]}],
+            educational_horizon=[
+                {"pool": pool, "groupRef": "A1/N2:N2-06:g01", "memberId": self.d1["id"],
+                 "purpose": "reassessment", "opportunities": 1, "reuseExposed": False, "rationale": "Fresh check."},
+                {"pool": pool, "groupRef": "A1/N2:N2-06:g01", "memberId": self.d1["id"],
+                 "purpose": "delayed", "opportunities": 1, "delayWindowDays": 7, "rationale": "Delayed check."},
+            ],
+        )
+        self.assertEqual(rep_multi_h["educationalHorizon"]["requests"][0]["admittedFreshReuse"], 1)
+        self.assertEqual(rep_multi_h["educationalHorizon"]["requests"][1]["admittedFreshReuse"], 0)
+        self.assertEqual(rep_multi_h["educationalHorizon"]["requests"][1]["missingFreshFamilies"], 1)
+
+        # Unrelated pool B2/N1 with its own separate stock is not blocked by A1/N2
+        pool_n1 = "B2/N1:N1-01:short_text:independent"
+        md_n1 = self._mdigest("B2/N1:N1-01:g01", "B2/N1:N1-01:g02")
+        n1_base = _admit_independent_item(
+            "n1-unrel-base", recipe="N1-01", branch="short_text", objective="B2/N1", pool=pool_n1,
+            group_ref="B2/N1:N1-01:g01", member_id=self.d_lex["id"], deps=[self.d_lex, self.d_lex_sup],
+            plan_sha=self.targets.plan_sha256, membership_digest=md_n1,
+            stimulus_family="unrel-sb", solution_family="unrel-solb", text="Unrelated base briefing.", slot=0,
+        )
+        n1_fresh = _admit_independent_item(
+            "n1-unrel", recipe="N1-01", branch="short_text", objective="B2/N1", pool=pool_n1,
+            group_ref="B2/N1:N1-01:g01", member_id=self.d_lex["id"], deps=[self.d_lex, self.d_lex_sup],
+            plan_sha=self.targets.plan_sha256, membership_digest=md_n1,
+            stimulus_family="unrel-s", solution_family="unrel-sol", text="Unrelated briefing.", slot=0,
+        )
+        rep_unrel = foundation_text.reconcile_curriculum_targets(
+            self.targets, memberships=self.memberships, ledger=self.ledger,
+            inventory=[f1, f2, n1_base, n1_fresh], inventory_scope="GENUINE", verify_inventory=lambda **kw: True,
+            attainment_claims=[{"claimId": "c-a1", "pool": pool, "objective": "A1/N2",
+                                "components": [{"componentId": "c1", "groupRef": "A1/N2:N2-06:g01", "memberId": self.d1["id"]}]}],
+            educational_horizon=[
+                {"pool": pool, "groupRef": "A1/N2:N2-06:g01", "memberId": self.d1["id"],
+                 "purpose": "reassessment", "opportunities": 1, "reuseExposed": False, "rationale": "Same pool lacks 3rd."},
+                {"pool": pool_n1, "groupRef": "B2/N1:N1-01:g01", "memberId": self.d_lex["id"],
+                 "purpose": "reassessment", "opportunities": 1, "reuseExposed": False, "rationale": "Separate pool has fresh."},
+            ],
+        )
+        self.assertEqual(rep_unrel["educationalHorizon"]["requests"][0]["missingFreshFamilies"], 1)
+        self.assertEqual(rep_unrel["educationalHorizon"]["requests"][1]["admittedFreshReuse"], 1)
+        self.assertEqual(rep_unrel["educationalHorizon"]["requests"][1]["missingFreshFamilies"], 0)
+        # Combined A2F + horizon reserve calculation check:
+        # 4 components => req=8 (pool base 4 -> +4 A2F base, reserve stays 1);
+        # +2 horizon => total base 10 -> ceil(10/0.9)=12 (reserve=2 => +1 additional reserve).
+        rep_res = foundation_text.reconcile_curriculum_targets(
+            self.targets, memberships=self.memberships, ledger=self.ledger,
+            attainment_claims=[{
+                "claimId": "res-comb", "pool": pool, "objective": "A1/N2",
+                "components": [
+                    {"componentId": "c1", "groupRef": "A1/N2:N2-06:g01", "memberId": self.d1["id"]},
+                    {"componentId": "c2", "groupRef": "A1/N2:N2-06:g02", "memberId": self.d2["id"]},
+                    {"componentId": "c3", "groupRef": "A1/N2:N2-06:g01", "memberId": self.d1["id"]},
+                    {"componentId": "c4", "groupRef": "A1/N2:N2-06:g02", "memberId": self.d2["id"]},
+                ],
+            }],
+            educational_horizon=[{
+                "pool": pool, "groupRef": "A1/N2:N2-06:g01", "memberId": self.d1["id"],
+                "purpose": "reassessment", "opportunities": 2, "reuseExposed": False, "rationale": "Reserve check.",
+            }],
+        )
+        comb_claim = rep_res["policyReconciliation"]["mc02DeterministicAttainment"]["claims"][0]
+        base_slots_total = rep_res["expandedQuantities"]["all"]["familySlots"]
+        self.assertEqual(comb_claim["exactFinalRequiredFamilies"], 8)
+        self.assertEqual(comb_claim["exactFinalAdditionalFamilies"], 4)
+        self.assertEqual(comb_claim["exactFinalAdditionalReserveFamilies"], 0)
+        self.assertEqual(rep_res["educationalHorizon"]["additionalBaseFamilies"], 2)
+        self.assertEqual(rep_res["educationalHorizon"]["additionalReserveFamilies"], 1)
+        self.assertEqual(rep_res["educationalHorizon"]["conditionalTotalFamilySlots"], base_slots_total + 4 + 2 + 1)
