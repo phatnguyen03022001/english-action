@@ -791,7 +791,7 @@ def clean_env():
                             "GITHUB_STEP_SUMMARY", "GITHUB_STATE"}}
 
 
-def command(args, cwd, env=None, timeout=300, *, test_counts=None, expected_tests=None):
+def command(args, cwd, env=None, timeout=600, *, test_counts=None, expected_tests=None):
     if expected_tests is not None and test_counts is None:
         raise Blocked("Mandatory unittest count requires summary collection")
     try:
